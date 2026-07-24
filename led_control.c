@@ -11,7 +11,7 @@
 #include <string.h>
 #include <time.h>
 
-#define LED_GPIO_CHIP MP_GPIO_CHIP
+#define LED_GPIO_CHIP "/dev/gpiochip0"
 #define LED_PWM_PERIOD_NS (1000000000LL / MP_LED_PWM_HZ)
 #define LED_TRANSITION_MS 350ULL
 #define LED_WRITE_FAILURE_LIMIT 5u

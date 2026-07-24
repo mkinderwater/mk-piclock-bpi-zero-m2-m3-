@@ -1,46 +1,170 @@
-# mk-piclock v1.9.5 BPI-M2 Zero: Build and Install
+# mk-piclock v1.9.5: Build and Install
 
-This release ports mk-piclock Kids to the Banana Pi M2 Zero running Armbian 26 Minimal.
+> A practical installation guide for the Raspberry Pi Zero W and Zero 2 W builds of mk-piclock Kids.
 
 | Product | HTTP API | Private IPC |
 |:--|:--|:--|
-| `1.9.5-bpi-m2-zero-r8` | `1.26` | `16` |
+| `1.9.5` | `1.26` | `16` |
+
+mk-piclock uses two native C services:
+
+- `mk-piclock-core` controls the OLED, touch sensor, RGB LED, alarms, messages, and audio.
+- `mk-piclock-api` provides the browser interface, uploads, media processing, backups, and diagnostics.
+
+Install both services from the same release.
+
+## Contents
+
+- [Before you start](#before-you-start)
+- [Supported platform](#supported-platform)
+- [Prepare Raspberry Pi OS](#prepare-raspberry-pi-os)
+- [Install build dependencies](#install-build-dependencies)
+- [Configure the Raspberry Pi hardware](#configure-the-raspberry-pi-hardware)
+- [Verify the hardware interfaces](#verify-the-hardware-interfaces)
+- [Extract and verify the release](#extract-and-verify-the-release)
+- [Build mk-piclock](#build-mk-piclock)
+- [Install the services](#install-the-services)
+- [Open the web interface](#open-the-web-interface)
+- [Reset a lost password](#reset-a-lost-password)
+- [Initial setup](#initial-setup)
+- [Upgrade an existing clock](#upgrade-an-existing-clock)
+- [Storage locations](#storage-locations)
+- [Logs and service control](#logs-and-service-control)
+- [Troubleshooting](#troubleshooting)
+
+---
+
+## Before you start
+
+You will need:
+
+- Raspberry Pi Zero W or Raspberry Pi Zero 2 W
+- Raspberry Pi OS Lite based on Debian 13 Trixie
+- SSD1322 256x64 OLED
+- MAX98357A I2S amplifier
+- 4-ohm, 3-watt speaker
+- TTP223B touch sensor
+- Common-cathode RGB LED with one resistor per colour channel
+- MicroSD card
+- Reliable 5 V power supply
+
+> [!IMPORTANT]
+> Review `pinouts.md` before applying power. Confirm every 3.3 V, 5 V, ground, GPIO, SPI, I2S, and LED connection.
+
+### Power
+
+Use a reliable **5 V, 2 A or better** power supply.
+
+A **USB-A to USB-C cable** is recommended for the current enclosure power connection. The simple USB-C power board does not perform full USB-C current negotiation, so some USB-C to USB-C supplies may not provide power correctly.
+
+Do not power the clock from the Raspberry Pi and an external 5 V input at the same time.
+
+---
 
 ## Supported platform
 
-- Banana Pi M2 Zero with Allwinner H2+ or H3
-- Armbian 26 Minimal, 32-bit ARM, current kernel
-- `overlay_prefix=sun8i-h3`
-- SSD1322 256x64 OLED on SPI0
-- MAX98357A I2S amplifier
-- TTP223B touch sensor
-- Common-cathode RGB LED
+### Operating system
 
-This is not the Raspberry Pi build. GPIO offsets, I2S pins, boot configuration, permissions, diagnostics, and wiring are specific to the BPI-M2 Zero.
+```text
+Raspberry Pi OS Lite
+Debian 13 Trixie
+```
 
-## 1. Set time and install dependencies
+The source uses the **libgpiod 2.x API**.
 
-Run the installation as root. `make install` does not elevate privileges or verify prerequisites.
+Confirm the operating system:
 
 ```bash
-timedatectl set-timezone America/Edmonton
-timedatectl set-ntp true
+cat /etc/os-release
+```
 
-apt-get update
-apt-get install --no-install-recommends -y \
+Confirm the Pi model:
+
+```bash
+tr -d '\0' </proc/device-tree/model
+printf '\n'
+```
+
+### Build jobs
+
+| Raspberry Pi | Build command |
+|:--|:--|
+| Zero W | `make -j1` |
+| Zero 2 W | `make -j2` |
+
+The project is intended for the Pi Zero and Zero 2 family. Pi 5 instructions are intentionally excluded.
+
+---
+
+## Prepare Raspberry Pi OS
+
+The easiest setup is through Raspberry Pi Imager.
+
+Before writing the microSD card, configure:
+
+- hostname
+- Wi-Fi network and password
+- username and password
+- SSH, when remote access is required
+- timezone
+
+For Calgary and Edmonton time:
+
+```bash
+sudo timedatectl set-timezone America/Edmonton
+sudo timedatectl set-ntp true
+```
+
+Confirm time synchronization:
+
+```bash
+timedatectl status
+timedatectl show -p NTPSynchronized
+```
+
+Expected values include:
+
+```text
+System clock synchronized: yes
+NTP service: active
+NTPSynchronized=yes
+```
+
+mk-piclock reads the Linux system clock. It does not contact an NTP server itself.
+
+> [!NOTE]
+> The clock has no built-in battery-backed real-time clock. Correct time after a power loss depends on Linux restoring time and reaching a network time source.
+
+---
+
+## Install build dependencies
+
+Update the package list:
+
+```bash
+sudo apt update
+```
+
+Install the required build packages:
+
+```bash
+sudo apt install --no-install-recommends -y \
   build-essential \
   pkg-config \
-  gpiod \
   libgpiod-dev \
   libpng-dev \
   libfreetype-dev \
-  fonts-dejavu \
   libasound2-dev \
   libmpg123-dev \
   libmp3lame-dev \
   libmicrohttpd-dev \
-  device-tree-compiler \
   unzip
+```
+
+Install the DejaVu system fonts used by the default clock face:
+
+```bash
+sudo apt-get install fonts-dejavu
 ```
 
 Confirm libgpiod 2.x:
@@ -49,412 +173,626 @@ Confirm libgpiod 2.x:
 pkg-config --modversion libgpiod
 ```
 
-## 2. Enable SSD1322 SPI0
+---
 
-Back up the Armbian boot environment:
+## Configure the Raspberry Pi hardware
 
-```bash
-cp /boot/armbianEnv.txt /boot/armbianEnv.txt.mk-piclock-backup
-nano /boot/armbianEnv.txt
-```
-
-Use one `overlays=` line. Add `spi-spidev` to that line and add these parameters:
-
-```ini
-# mk-piclock SSD1322 OLED on SPI0
-overlays=spi-spidev
-param_spidev_spi_bus=0
-param_spidev_spi_cs=0
-param_spidev_max_freq=10000000
-```
-
-When another stock overlay already exists, keep it on the same line:
-
-```ini
-overlays=i2c0 spi-spidev
-```
-
-Do not add Raspberry Pi settings such as `dtparam=`, `dtoverlay=`, or `gpu_mem=`. Armbian does not use Raspberry Pi `config.txt` syntax.
-
-## 3. Upload and extract the release
-
-From another computer:
-
-```bash
-scp mk-piclock-v1.9.5-bpi-m2-zero-r8-release.zip \
-  root@<clock-ip>:/root/
-scp mk-piclock-v1.9.5-bpi-m2-zero-r8-release.zip.sha256 \
-  root@<clock-ip>:/root/
-```
-
-On the clock:
-
-```bash
-cd /root
-sha256sum -c mk-piclock-v1.9.5-bpi-m2-zero-r8-release.zip.sha256
-rm -rf mk-piclock-v1.9.5-bpi-m2-zero-r8
-unzip mk-piclock-v1.9.5-bpi-m2-zero-r8-release.zip
-cd mk-piclock-v1.9.5-bpi-m2-zero-r8
-```
-
-## 4. Install the MAX98357A overlay manually
-
-The application installer does not modify `/boot`, `/boot/armbianEnv.txt`, or Device Tree overlays.
-
-Confirm the bundled overlay contains the required 256x master-clock setting:
-
-```bash
-grep -n 'simple-audio-card,mclk-fs' \
-  hardware/max98357a-bpi-m2-zero.dts
-```
-
-Expected:
+Raspberry Pi OS Lite based on Debian 13 stores boot configuration in:
 
 ```text
-simple-audio-card,mclk-fs = <256>;
+/boot/firmware/config.txt
 ```
 
-Install the overlay explicitly:
+### 1. Back up the file
 
 ```bash
-armbian-add-overlay hardware/max98357a-bpi-m2-zero.dts
+sudo cp /boot/firmware/config.txt \
+  /boot/firmware/config.txt.mk-piclock-backup
 ```
 
-Confirm Armbian registered it:
+### 2. Edit the file
 
 ```bash
-grep '^user_overlays=' /boot/armbianEnv.txt
+sudo nano /boot/firmware/config.txt
 ```
 
-The line must include:
+Add these lines under the existing `[all]` section:
 
-```text
-max98357a-bpi-m2-zero
+```ini
+# mk-piclock hardware
+
+# SSD1322 OLED on SPI0
+dtparam=spi=on
+
+# Disable the Pi analogue audio device
+dtparam=audio=off
+
+# MAX98357A I2S amplifier
+dtoverlay=max98357a,sdmode-pin=4
+
+# Reduce memory reserved for legacy GPU functions
+gpu_mem=16
 ```
 
-There must be only one `user_overlays=` line. Keep multiple custom overlays space-separated on that line.
+> [!IMPORTANT]
+> Do not add a second `[all]` heading. Each setting should appear only once.
+> Connect the MAX98357A `SD`, `EN`, or `SD_MODE` pin to BCM GPIO4, physical pin 7. Do not also tie that amplifier pin to 3.3 V or 5 V.
 
-The overlay enables I2S0 on:
+If upgrading an existing clock, replace:
 
-- PA18, physical pin 28: LRCLK
-- PA19, physical pin 27: BCLK
-- PA20, physical pin 40: audio data
+```ini
+dtoverlay=max98357a,no-sdmode
+```
 
-PA21, physical pin 38, remains available for the touch sensor.
+with:
 
-## 5. Reboot and verify the hardware
+```ini
+dtoverlay=max98357a,sdmode-pin=4
+```
 
-Device Tree and SPI changes become active during boot:
+Then add the GPIO4 to SD/EN wire before rebooting. Managed shutdown mutes the amplifier while idle and removes the static that can follow songs and chimes.
+
+No changes to `/boot/firmware/cmdline.txt` are required.
+
+### 3. Reboot
 
 ```bash
-sync
-systemctl reboot
+sudo reboot
 ```
 
-If the normal reboot request times out:
+---
 
-```bash
-sync
-systemctl reboot --force
-```
+## Verify the hardware interfaces
 
-After reconnecting:
+After rebooting, verify SPI and GPIO:
 
 ```bash
 ls -l /dev/spidev0.0 /dev/gpiochip0
-aplay -l
-cat /proc/asound/cards
 ```
 
-Expected:
-
-- `/dev/spidev0.0` exists
-- `/dev/gpiochip0` exists
-- ALSA card `MAX98357A` exists
-
-Confirm the installed overlay has the corrected clock setting:
+Verify that Linux created an ALSA sound card and playback device:
 
 ```bash
-DTBO=$(find /boot -type f -name 'max98357a-bpi-m2-zero.dtbo' -print -quit)
-echo "$DTBO"
-dtc -I dtb -O dts "$DTBO" 2>/dev/null | grep 'simple-audio-card,mclk-fs'
+cat /proc/asound/cards
+cat /proc/asound/pcm
 ```
 
-Expected:
+The output should contain an I2S playback device. The exact card name can vary with the Raspberry Pi OS kernel.
+
+### Expected GPIO assignments
+
+| Device | BCM GPIO | Physical pin |
+|:--|--:|--:|
+| OLED SPI clock | GPIO11 | 23 |
+| OLED SPI data | GPIO10 | 19 |
+| OLED chip select | GPIO8 | 24 |
+| OLED D/C | GPIO25 | 22 |
+| OLED reset | GPIO27 | 13 |
+| Touch sensor output | GPIO20 | 38 |
+| RGB LED red | GPIO5 | 29 |
+| RGB LED green | GPIO6 | 31 |
+| RGB LED blue | GPIO13 | 33 |
+
+See `pinouts.md` for the complete power, OLED, amplifier, speaker, touch, and RGB LED wiring table.
+
+---
+
+## Extract and verify the release
+
+Place the release ZIP and `.sha256` file in the same directory.
+
+For this v1.9.5 release:
+
+```bash
+cd ~
+sha256sum -c mk-piclock-v1.9.5-release.zip.sha256
+rm -rf mk-piclock-v1.9.5
+unzip mk-piclock-v1.9.5-release.zip
+cd mk-piclock-v1.9.5
+```
+
+A successful checksum test reports:
 
 ```text
-simple-audio-card,mclk-fs = <0x100>;
+mk-piclock-v1.9.5-release.zip: OK
 ```
 
-`0x100` is hexadecimal for 256.
+When installing a differently named package, replace the filenames and directory name in the commands above.
 
-Test audio directly:
+---
+
+## Build mk-piclock
+
+### Raspberry Pi Zero W
 
 ```bash
-speaker-test \
-  -D plughw:CARD=MAX98357A,DEV=0 \
-  -c 2 \
-  -r 48000 \
-  -F S16_LE \
-  -t sine
+make clean
+make -j1
 ```
 
-Stop with `Ctrl+C`.
-
-## 6. Build
-
-The M2 Zero has 512 MB RAM. Two build jobs are conservative:
+### Raspberry Pi Zero 2 W
 
 ```bash
 make clean
 make -j2
 ```
 
-Confirm both binaries exist:
+Confirm both programs were created:
 
 ```bash
 ls -lh mk-piclock-core mk-piclock-api
 ```
 
-## 7. Install the application
+Do not continue if either binary is missing.
+
+---
+
+## Install the services
 
 Run:
 
 ```bash
 make install
-```
-
-`make install` must be run as root. It does not use `sudo` or test whether the documented prerequisites were completed.
-
-`make install` stays within the application layer. It:
-
-- creates restricted service users and required groups
-- installs persistent SPI and GPIO udev permissions
-- grants the core access to audio, SPI, and GPIO
-- installs both binaries, assets, web files, API schema, and systemd units
-- preserves existing configuration and uploaded media
-- enables and restarts the core and API services
-
-It does not:
-
-- edit `/boot/armbianEnv.txt`
-- install, compile, validate, or remove Device Tree overlays
-- call `armbian-add-overlay`
-- reboot the board
-
-## 8. Verify services
-
-```bash
-systemctl --no-pager --full status \
+sudo systemctl restart \
   mk-piclock-core.service \
   mk-piclock-api.service
 ```
 
-Expected device permissions after installation:
+> [!IMPORTANT]
+> Do not run `sudo make install`. The Makefile uses `sudo` only for the steps that require it.
 
-```text
-/dev/spidev0.0  root spi   0660
-/dev/gpiochip0  root gpio  0660
+The installer:
+
+- creates restricted service accounts
+- grants the core access to audio, SPI, and GPIO
+- installs both binaries under `/opt/mk-piclock`
+- installs the default alarm and message chime
+- installs the complete web interface and OpenAPI document
+- installs and enables both systemd services
+- preserves existing configuration and uploaded media during upgrades
+
+Confirm both services are running:
+
+```bash
+sudo systemctl --no-pager --full status \
+  mk-piclock-core.service \
+  mk-piclock-api.service
 ```
 
-Both services should be active.
+Both should show:
 
-## 9. Open the GUI
+```text
+Active: active (running)
+```
+
+---
+
+## Open the web interface
+
+### Find the clock address from the OLED
+
+Simply hold down the touch sensor. The OLED network diagnostics screen shows:
+
+- Wi-Fi network name
+- Wi-Fi signal strength
+- IP address
+- hostname
+
+Tap the sensor to close the screen. It also closes automatically.
+
+### Find the address from Linux
+
+```bash
+hostname -I
+```
+
+Open the clock in a browser:
 
 ```text
 http://<clock-ip>:8080/
 ```
 
-## Hardware profile
-
-The BPI build uses these libgpiod line offsets on `/dev/gpiochip0`:
-
-| Function | Allwinner pin | Line | Physical pin |
-|:--|:--|--:|--:|
-| OLED reset | PA0 | 0 | 13 |
-| OLED D/C | PA2 | 2 | 22 |
-| RGB red | PA7 | 7 | 29 |
-| RGB green | PA8 | 8 | 31 |
-| RGB blue | PA9 | 9 | 33 |
-| Touch | PA21 | 21 | 38 |
-
-SPI0 uses `/dev/spidev0.0`:
-
-| Function | Allwinner pin | Physical pin |
-|:--|:--|--:|
-| MOSI | PC0 | 19 |
-| MISO, unused by OLED | PC1 | 21 |
-| Clock | PC2 | 23 |
-| CE0 / CS | PC3 | 24 |
-
-See `pinouts.md` before applying power.
-
-## Audio behavior
-
-The API intentionally re-encodes uploaded music as mono MP3. This reduces storage use and is appropriate for the single-speaker clock.
-
-The BPI core decodes that mono MP3 as dual-mono stereo PCM before ALSA playback. The sample rate is unchanged. Duplicating each mono sample into both I2S slots gives the H2+/H3 controller and MAX98357A a standard two-slot I2S frame, preventing slow and low-pitched playback.
-
-The required pair is:
+Example:
 
 ```text
-Device Tree: simple-audio-card,mclk-fs = <256>
-Playback:    MPG123_FORCE_STEREO
+http://192.168.1.42:8080/
 ```
 
-Do not remove either BPI-specific correction.
+### Password behaviour
 
-The core first checks the optional environment variable:
+- When no password is configured, the controls open directly.
+- When a password exists, the browser asks for it before opening the controls.
+- Set, change, or remove the password under **System**.
+
+The password is intentionally simple and stored as plain text on the clock. Keep port `8080` on a trusted home network. Do not expose it to the internet.
+
+---
+
+## Reset a lost password
+
+A lost web password can be cleared from an SSH session or a local Linux terminal on the Raspberry Pi. You must still know the Raspberry Pi Linux account password to use `sudo`.
+
+The OLED network diagnostics screen can show the clock IP address when needed. Simply hold down the touch sensor to open it.
+
+### 1. Connect to the clock
+
+From another computer:
+
+```bash
+ssh <linux-user>@<clock-ip>
+```
+
+Replace `<linux-user>` with the Raspberry Pi OS username and `<clock-ip>` with the address shown on the OLED.
+
+### 2. Stop the web service
+
+```bash
+sudo systemctl stop mk-piclock-api.service
+```
+
+### 3. Remove the saved web password
+
+```bash
+sudo rm -f \
+  /opt/mk-piclock/config/web-password.txt \
+  /opt/mk-piclock/config/.web-password.tmp
+```
+
+### 4. Start the web service
+
+```bash
+sudo systemctl start mk-piclock-api.service
+sudo systemctl --no-pager --full status mk-piclock-api.service
+```
+
+The service should report `Active: active (running)`.
+
+### 5. Open the web interface
+
+Reload:
 
 ```text
-MK_PICLOCK_ALSA_DEVICE
+http://<clock-ip>:8080/
 ```
 
-When unset, it finds the `MAX98357A` ALSA card and opens its first playback device through `plughw`. It falls back to ALSA `default` only when no matching card exists.
+The password prompt will no longer appear. Open **System** to set a new password, or leave it blank to keep password protection disabled.
 
-To force a device:
+> [!IMPORTANT]
+> This resets only the mk-piclock web password. It does not change the Raspberry Pi Linux login and does not remove alarms, settings, images, music, stories, or backups.
+
+---
+
+## Initial setup
+
+Complete the following in the web interface:
+
+1. Open **Display** and set the clock name, time format, font, brightness, and bedtime schedule.
+2. Choose the browser preview colour that matches the physical OLED panel.
+3. Upload normal artwork under **Day Images**.
+4. Upload night artwork under **Bedtime Images**.
+5. Upload songs under **Music**.
+6. Upload story MP3 files under **Stories**.
+7. Configure the alarm slots.
+8. Configure Story Mode and its intro text.
+9. Open **Lighting**, select the six activity profiles, and test the RGB LED channels.
+10. Open **System** and confirm network, NTP, storage, OLED, touch, and service health.
+11. Set an optional web password under **System**.
+12. Download an initial backup.
+
+### Messages
+
+Each OLED message can optionally play the built-in short chime when it appears. The chime is skipped when other audio is already playing.
+
+### Touch controls
+
+- Tap while an alarm is active to dismiss it.
+- Tap while music or a story is playing to stop it.
+- Hold, then release, to play a random song.
+- Keep holding to open network diagnostics.
+- Tap ten times within the Story Mode window to play a random story when Story Mode is enabled.
+
+The diagnostic hold does not start music and is not counted toward Story Mode.
+
+### Browser confirmations
+
+Save, test, upload, delete, and other confirmations appear in a floating notice. The result remains visible even when the page is scrolled.
+
+---
+
+## Upgrade an existing clock
+
+Installing a new release replaces the programs, web interface, service files, default alarm, message chime, and API document.
+
+It does not intentionally remove:
+
+- clock configuration
+- alarm settings
+- uploaded images
+- uploaded music
+- uploaded stories
+- uploaded fonts
+- RGB lighting settings
+- optional web password
+
+### Recommended upgrade steps
 
 ```bash
-systemctl edit mk-piclock-core.service
+cd ~/mk-piclock-v1.9.5
+make clean
+make -j2
+make install
+sudo systemctl restart \
+  mk-piclock-core.service \
+  mk-piclock-api.service
 ```
 
-```ini
-[Service]
-Environment=MK_PICLOCK_ALSA_DEVICE=plughw:0,0
+Use `make -j1` on a Pi Zero W.
+
+Confirm the installed versions under **System**:
+
+```text
+Product:     1.9.5
+HTTP API:    1.26
+Private IPC: 16
 ```
 
-Then:
+The core, API, and browser interface must come from the same release.
+
+When the browser reports an API version mismatch:
+
+1. Rebuild the release.
+2. Run `make install` again.
+3. Restart both services.
+4. Hard-refresh the browser.
+
+### Backup before a major change
+
+Use **System > Download Backup** before large upgrades or configuration changes.
+
+Uploaded music and stories are excluded from the built-in backup and should be copied separately when required:
 
 ```bash
-systemctl daemon-reload
-systemctl restart mk-piclock-core.service
+sudo cp -a /opt/mk-piclock/assets/music ~/mk-piclock-music-backup
+sudo cp -a /opt/mk-piclock/assets/stories ~/mk-piclock-stories-backup
 ```
 
-## Logs
+---
+
+## Storage locations
+
+| Purpose | Path |
+|:--|:--|
+| Core binary | `/opt/mk-piclock/mk-piclock-core` |
+| API binary | `/opt/mk-piclock/mk-piclock-api` |
+| Day Images | `/opt/mk-piclock/assets/images` |
+| Bedtime Images | `/opt/mk-piclock/assets/bedtime-images` |
+| Music | `/opt/mk-piclock/assets/music` |
+| Music processing | `/opt/mk-piclock/assets/music/.processing` |
+| Stories | `/opt/mk-piclock/assets/stories` |
+| Fonts | `/opt/mk-piclock/assets/fonts` |
+| Default alarm | `/opt/mk-piclock/assets/default-alarm.mp3` |
+| Message chime | `/opt/mk-piclock/assets/message-chime.mp3` |
+| Clock configuration | `/opt/mk-piclock/config/clock.conf` |
+| Optional web password | `/opt/mk-piclock/config/web-password.txt` |
+| Event log | `/opt/mk-piclock/config/event.log` |
+| Web interface | `/opt/mk-piclock/web` |
+| OpenAPI document | `/opt/mk-piclock/api/openapi-v1.json` |
+| Private core socket | `/run/mk-piclock/core.sock` |
+
+Old `auth`, `faces`, `bedtime-faces`, and `bedtime_faces` directories are not used.
+
+---
+
+## Logs and service control
+
+### View service status
 
 ```bash
-journalctl -u mk-piclock-core.service -f
-journalctl -u mk-piclock-api.service -f
+sudo systemctl status mk-piclock-core.service
+sudo systemctl status mk-piclock-api.service
 ```
 
-Recent logs:
+### Restart both services
 
 ```bash
-journalctl --no-pager -n 100 \
+sudo systemctl restart \
+  mk-piclock-core.service \
+  mk-piclock-api.service
+```
+
+### Recent core log
+
+```bash
+sudo journalctl -b \
+  -u mk-piclock-core.service \
+  -n 100 \
+  --no-pager
+```
+
+### Recent API log
+
+```bash
+sudo journalctl -b \
+  -u mk-piclock-api.service \
+  -n 100 \
+  --no-pager
+```
+
+### Follow both logs
+
+```bash
+sudo journalctl -f \
   -u mk-piclock-core.service \
   -u mk-piclock-api.service
 ```
 
-The core log should identify:
-
-- touch on `gpiochip0 line 21`
-- RGB on lines `7/8/9`
-- the selected ALSA playback device
-- OLED initialization
+---
 
 ## Troubleshooting
 
-### OLED unavailable
+### Web interface does not open
+
+Confirm the API is running:
 
 ```bash
-ls -l /dev/spidev0.0 /dev/gpiochip0
-grep -E '^(overlay_prefix|overlays|param_spidev|user_overlays)=' \
-  /boot/armbianEnv.txt
-journalctl -u mk-piclock-core.service --no-pager -n 100
+sudo systemctl restart mk-piclock-core mk-piclock-api
+sudo systemctl --no-pager --full status mk-piclock-api
+sudo journalctl -b -u mk-piclock-api -n 100 --no-pager
 ```
 
-Confirm OLED D/C is physical pin 22 and reset is physical pin 13. The software uses line 2 and line 0.
-
-### No sound
+Confirm the clock IP:
 
 ```bash
-aplay -l
-cat /proc/asound/cards
-dmesg | grep -Ei 'max98357|simple-card|i2s|asoc'
-journalctl -u mk-piclock-core.service --no-pager -n 100
+hostname -I
 ```
 
-Test ALSA directly:
+Port `8080` must be reachable from the local network.
 
-```bash
-speaker-test \
-  -D plughw:CARD=MAX98357A,DEV=0 \
-  -c 2 \
-  -r 48000 \
-  -F S16_LE \
-  -t sine
-```
+### Forgotten web password
 
-Confirm the amplifier uses physical pins 27, 28, and 40. Physical pin 38 is reserved for touch.
+Follow [Reset a lost password](#reset-a-lost-password). The recovery removes only the optional web password file and leaves the clock configuration and media intact.
 
-### Audio is slow or low-pitched
+### API version mismatch
 
-Confirm the installed overlay still has the 256x setting:
-
-```bash
-DTBO=$(find /boot -type f -name 'max98357a-bpi-m2-zero.dtbo' -print -quit)
-dtc -I dtb -O dts "$DTBO" 2>/dev/null | grep 'simple-audio-card,mclk-fs'
-```
-
-Expected:
-
-```text
-simple-audio-card,mclk-fs = <0x100>;
-```
-
-Confirm no clock-ratio error occurred:
-
-```bash
-dmesg | grep -Ei 'unsupported oversample|i2s|asoc'
-```
-
-The current release must also be installed so mono MP3 files are expanded to two-channel PCM during playback. Rebuild and reinstall from this R8 package if an older BPI binary remains.
-
-### Touch unavailable
-
-```bash
-gpioinfo /dev/gpiochip0 | sed -n '1,30p'
-```
-
-Touch must be on PA21, physical pin 38, `gpiochip0` line 21. Power the TTP223B from 3.3 V.
-
-### RGB unavailable
-
-Confirm the common-cathode LED uses:
-
-- PA7 / line 7 / physical pin 29
-- PA8 / line 8 / physical pin 31
-- PA9 / line 9 / physical pin 33
-
-Each colour requires its own resistor.
-
-### Permission denied
-
-```bash
-getent group spi gpio audio
-id mk-piclock-core
-ls -l /dev/spidev0.0 /dev/gpiochip0
-```
-
-Reapply the installed rule:
-
-```bash
-udevadm control --reload-rules
-udevadm trigger --subsystem-match=spidev --action=change
-udevadm trigger --subsystem-match=gpio --action=change
-systemctl restart mk-piclock-core.service
-```
-
-## Upgrade
-
-Extract the new BPI release into a new directory, then run:
+Reinstall the complete release, not only one binary:
 
 ```bash
 make clean
 make -j2
 make install
+sudo systemctl restart mk-piclock-core mk-piclock-api
 ```
 
-`make install` assumes every hardware, dependency, and boot step above was completed successfully. It performs no prerequisite validation.
+Use `make -j1` on a Pi Zero W, then hard-refresh the browser.
 
-The application installer preserves `/opt/mk-piclock/config` and user-added media. It does not change the existing Armbian boot configuration or Device Tree overlay. Reinstall the bundled overlay manually only when its source has changed in the release notes.
+### OLED is blank
+
+```bash
+ls -l /dev/spidev0.0 /dev/gpiochip0
+id mk-piclock-core
+sudo journalctl -b -u mk-piclock-core -n 100 --no-pager
+```
+
+Confirm:
+
+- SPI is enabled
+- OLED wiring matches `pinouts.md`
+- OLED power is 3.3 V where specified
+- D/C, reset, and chip-select pins are correct
+- `mk-piclock-core` belongs to the `spi` and `gpio` groups
+
+### No sound
+
+Check the kernel ALSA devices and the core service log:
+
+```bash
+cat /proc/asound/cards
+cat /proc/asound/pcm
+id mk-piclock-core
+sudo journalctl -b -u mk-piclock-core.service -n 100 --no-pager
+```
+
+Confirm:
+
+- `dtoverlay=max98357a,sdmode-pin=4` is active
+- the amplifier is connected to the Pi I2S pins
+- amplifier SD/EN is connected to BCM GPIO4, physical pin 7
+- the speaker is connected to the amplifier output
+- `mk-piclock-core` belongs to the `audio` group
+
+### Touch does not respond
+
+Confirm the TTP223B output is connected to BCM GPIO20, physical pin 38.
+
+Follow the core log while touching the sensor:
+
+```bash
+sudo journalctl -f -u mk-piclock-core.service
+```
+
+### Network diagnostics shows unavailable values
+
+The OLED and System diagnostics read values exposed by the Linux network driver. SSID or signal fields can show unavailable when the interface is disconnected or the driver does not expose the value.
+
+### Wrong time after startup
+
+```bash
+sudo timedatectl set-timezone America/Edmonton
+sudo timedatectl set-ntp true
+timedatectl status
+```
+
+Allow the Pi to connect to Wi-Fi and synchronize.
+
+### Build header is missing
+
+Install the matching development package, then rebuild:
+
+```bash
+make clean
+make -j2
+```
+
+Common packages are:
+
+- `libmicrohttpd-dev`
+- `libgpiod-dev`
+- `libasound2-dev`
+- `libmpg123-dev`
+- `libmp3lame-dev`
+- `libfreetype-dev`
+- `libpng-dev`
+
+### Re-add existing image assets
+
+The recommended method is uploading the original PNG files through **Day Images** and **Bedtime Images**. The API retains the PNG and creates a matching 8-bit grayscale OLED `.raw` source. Final 4-bit quantization occurs only after the image is cropped and resized for the active clock layout.
+
+Older packed 4-bit `.raw` files remain compatible. Re-upload the original PNG to regenerate an existing image with the improved v1.9.5 conversion pipeline.
+
+Existing converted artwork works only when both files share the same base name:
+
+```text
+example.png
+example.raw
+```
+
+After copying files manually, restore ownership and restart the services:
+
+```bash
+sudo chown -R mk-piclock-api:mk-piclock /opt/mk-piclock/assets
+sudo chmod -R u=rwX,g=rX,o= /opt/mk-piclock/assets
+sudo systemctl restart mk-piclock-core mk-piclock-api
+```
+
+A PNG without its converted `.raw` partner does not appear in the OLED image rotation.
+
+---
+
+## Related documentation
+
+| Document | Purpose |
+|:--|:--|
+| `README.md` | Features and normal use |
+| `pinouts.md` | Complete hardware wiring |
+| `CHANGELOG.md` | Version history |
+| `RELEASE_NOTES.md` | Current release changes |
+| `ADDON_API.md` | HTTP API details |
+| `api/openapi-v1.json` | OpenAPI schema |
+### Clock skew warning
+
+The build checks for source files dated in the future and normalizes them before compiling. If the Raspberry Pi clock itself is wrong, synchronize it first:
+
+```bash
+sudo timedatectl set-ntp true
+sudo systemctl restart systemd-timesyncd
+timedatectl status
+```
+
+To normalize an already extracted source tree manually:
+
+```bash
+find . -type f -exec touch {} +
+make clean
+make -j2
+```
+

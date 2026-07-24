@@ -1,64 +1,11 @@
-## v1.9.5-bpi-m2-zero-r8 - 2026-07-23
-
-### Trust-the-instructions installer
-
-- Removed prerequisite and device checks from the `make install` execution path.
-- Removed future-dated source normalization from the default build path.
-- Replaced conditional user and group probes with a declarative `systemd-sysusers` file.
-- Made installation root-only and removed automatic sudo detection.
-- Kept boot and Device Tree setup outside the application installer.
-- Changed dependency examples to `apt-get` and explicitly retained the `fonts-dejavu` package.
-- Retained the corrected MAX98357A overlay and mono-to-dual-mono playback.
-- Retained HTTP API 1.26 and private IPC 16.
-
-## v1.9.5-bpi-m2-zero-r4 - 2026-07-23
-
-### Application-only installer
-
-- Removed automatic MAX98357A overlay installation and validation from `make install`.
-- Removed the bundled hardware installer script.
-- Kept the corrected overlay source with `simple-audio-card,mclk-fs = <256>` for explicit manual installation.
-- Limited `make install` to application users, permissions, binaries, assets, web files, systemd units, and service startup.
-- Made the application installer leave `/boot`, `armbianEnv.txt`, Device Tree overlays, and board rebooting untouched.
-- Updated `INSTALL.md` with separate hardware setup, reboot, verification, build, and application-install stages.
-- Retained mono MP3 storage and dual-mono stereo PCM playback.
-- Retained HTTP API 1.26 and private IPC 16.
-
-## v1.9.5-bpi-m2-zero-r3 - 2026-07-23
-
-### Installer-enforced audio corrections
-
-- Made `make install` validate and install the bundled MAX98357A overlay.
-- Verified the target board, H3 overlay prefix, and required SPI0 settings before installation.
-- Required `simple-audio-card,mclk-fs = <256>` in the source overlay.
-- Added post-install DTBO inspection to verify the compiled 256x master-clock setting.
-- Moved the mono-to-dual-mono playback requirement into the BPI hardware profile.
-- Kept API music transcoding mono while decoding it to a standard two-slot I2S frame.
-- Updated installation, verification, upgrade, and slow-audio troubleshooting instructions.
-- Retained HTTP API 1.26 and private IPC 16.
-
-## v1.9.5-bpi-m2-zero-r2 - 2026-07-23
-
-### Banana Pi audio corrections
-
-- Added `simple-audio-card,mclk-fs = <256>` to the MAX98357A overlay.
-- Forced mono MP3 sources to two-channel PCM during playback to preserve normal speed and pitch.
-- Retained the existing proven MAX98357A SD/EN wiring.
-
-## v1.9.5-bpi-m2-zero - 2026-07-23
-
-### Banana Pi M2 Zero port
-
-- Added a dedicated BPI-M2 Zero hardware profile for Armbian 26 Minimal.
-- Mapped OLED reset, OLED D/C, touch, and RGB outputs to confirmed gpiochip0 offsets.
-- Added the BPI MAX98357A I2S overlay while preserving PA21 for touch.
-- Added persistent SPI and GPIO permissions for the restricted core service.
-- Added MAX98357A ALSA card discovery and an optional device override.
-- Generalized board identity diagnostics and added a machine-ID Inventory ID fallback.
-- Replaced installation and wiring documentation with BPI-M2 Zero instructions.
-- Retained HTTP API 1.26 and private IPC 16.
-
 ## v1.9.5 - 2026-07-17
+
+### MAX98357A shutdown control documentation refresh
+
+- Changed the recommended overlay to `dtoverlay=max98357a,sdmode-pin=4`.
+- Added MAX98357A SD / EN wiring on BCM GPIO4, physical pin 7.
+- Documented the upgrade path from `no-sdmode` and noted that no application rebuild is required.
+- Updated the complete connection table, 40-pin header map, GPIO list, pre-power checklist, installation guide, and sound troubleshooting.
 
 ### Fixed-position clock release
 

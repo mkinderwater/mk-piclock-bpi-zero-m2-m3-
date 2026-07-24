@@ -19,8 +19,8 @@ let authPromise = null;
 let authResolve = null;
 let noticeTimer = null;
 const statusListeners = new Set();
-const GUI_VERSION = '1.9.5-bpi-m2-zero-r8';
-const GUI_ASSET_VERSION = '1.9.5-bpi-m2-zero-r8';
+const GUI_VERSION = '1.9.5';
+const GUI_ASSET_VERSION = '1.9.5';
 const REQUIRED_API_VERSION = '1.26';
 const oledPreviewIntensity = Array.from({length: 16}, (_, level) =>
     level === 0 ? 0 : Math.pow(level / 15, 0.48));

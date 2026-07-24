@@ -6,7 +6,6 @@ After=network.target sound.target
 Type=simple
 User=mk-piclock-core
 Group=mk-piclock
-SupplementaryGroups=audio spi gpio
 Environment=MK_PICLOCK_API_USER=mk-piclock-api
 ExecStart=/opt/mk-piclock/mk-piclock-core
 WorkingDirectory=/opt/mk-piclock
@@ -31,7 +30,7 @@ CapabilityBoundingSet=
 RestrictAddressFamilies=AF_UNIX AF_INET
 ReadWritePaths=/opt/mk-piclock/config /run/mk-piclock
 
-# The core owns the BPI-M2 Zero OLED, RGB LED, GPIO touch input, audio and persistent clock state.
+# The core owns the OLED, RGB LED, GPIO touch input, audio and persistent clock state.
 # Its private SOCK_SEQPACKET socket is /run/mk-piclock/core.sock.
 
 [Install]

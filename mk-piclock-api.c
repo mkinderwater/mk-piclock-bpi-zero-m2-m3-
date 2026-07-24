@@ -42,7 +42,6 @@
 #include FT_FREETYPE_H
 
 #include "asset_store.h"
-#include "hardware_profile.h"
 #include "font_catalog.h"
 #include "ipc_protocol.h"
 #include "music_jobs.h"
@@ -51,7 +50,7 @@
 
 #define API_NAME "mk-piclock-api"
 #define API_VERSION "1.26"
-#define PRODUCT_VERSION MP_PRODUCT_VERSION
+#define PRODUCT_VERSION "1.9.5"
 #define BUILD_TIMESTAMP __DATE__ " " __TIME__
 #define DEFAULT_PUBLIC_BIND "0.0.0.0"
 #define DEFAULT_PUBLIC_PORT 8080
@@ -1723,7 +1722,7 @@ struct diagnostic_info {
     char kernel_release[128];
     char architecture[64];
     char hardware_model[256];
-    char board_serial[64];
+    char pi_serial[64];
     char board_revision[64];
     char machine_id[64];
     char inventory_id[32];
@@ -1886,7 +1885,7 @@ static int read_cpuinfo_value(const char *key, char *out, size_t out_len) {
     return found ? 0 : -1;
 }
 
-static void normalize_board_serial(char *serial) {
+static void normalize_pi_serial(char *serial) {
     if (!serial) return;
     trim_diagnostic_text(serial);
     if (serial[0] == '0' && (serial[1] == 'x' || serial[1] == 'X'))
@@ -1924,18 +1923,17 @@ static void build_inventory_id(const char *serial, char *out, size_t out_len) {
     }
 }
 
-static void read_board_identity(struct diagnostic_info *info) {
+static void read_pi_identity(struct diagnostic_info *info) {
     if (read_diagnostic_file("/sys/firmware/devicetree/base/serial-number",
-                             info->board_serial, sizeof(info->board_serial)) != 0 &&
+                             info->pi_serial, sizeof(info->pi_serial)) != 0 &&
         read_diagnostic_file("/proc/device-tree/serial-number",
-                             info->board_serial, sizeof(info->board_serial)) != 0) {
-        (void)read_cpuinfo_value("Serial", info->board_serial, sizeof(info->board_serial));
+                             info->pi_serial, sizeof(info->pi_serial)) != 0) {
+        (void)read_cpuinfo_value("Serial", info->pi_serial, sizeof(info->pi_serial));
     }
-    normalize_board_serial(info->board_serial);
+    normalize_pi_serial(info->pi_serial);
     (void)read_cpuinfo_value("Revision", info->board_revision, sizeof(info->board_revision));
     (void)read_diagnostic_file("/etc/machine-id", info->machine_id, sizeof(info->machine_id));
-    build_inventory_id(info->board_serial[0] ? info->board_serial : info->machine_id,
-                       info->inventory_id, sizeof(info->inventory_id));
+    build_inventory_id(info->pi_serial, info->inventory_id, sizeof(info->inventory_id));
 
     char implementer[32] = "";
     char cpu_architecture[32] = "";
@@ -2256,7 +2254,7 @@ static void read_platform_details(struct diagnostic_info *info) {
     (void)read_diagnostic_file("/proc/device-tree/model", info->hardware_model, sizeof(info->hardware_model));
     if (!info->hardware_model[0])
         (void)read_diagnostic_file("/sys/firmware/devicetree/base/model", info->hardware_model, sizeof(info->hardware_model));
-    read_board_identity(info);
+    read_pi_identity(info);
 
     char uptime[128];
     if (read_diagnostic_file("/proc/uptime", uptime, sizeof(uptime)) == 0) {
@@ -2462,9 +2460,7 @@ static enum MHD_Result serve_diagnostics(struct MHD_Connection *connection) {
     append_json_string_field(&body, "kernel_release", info.kernel_release);
     append_json_string_field(&body, "architecture", info.architecture);
     append_json_string_field(&body, "hardware_model", info.hardware_model);
-    append_json_string_field(&body, "board_serial", info.board_serial);
-    /* Retain the original field for GUI/API compatibility with the Pi release. */
-    append_json_string_field(&body, "pi_serial", info.board_serial);
+    append_json_string_field(&body, "pi_serial", info.pi_serial);
     append_json_string_field(&body, "board_revision", info.board_revision);
     append_json_string_field(&body, "machine_id", info.machine_id);
     append_json_string_field(&body, "inventory_id", info.inventory_id);
@@ -2530,7 +2526,7 @@ static enum MHD_Result serve_diagnostic_report(struct MHD_Connection *connection
         "mk-piclock Diagnostic Report\nGenerated: %s\nSoftware: %s\nAPI: %s\nCompiled: %s\n\n"
         "Platform\nHardware: %s\nOperating system: %s\nOS version: %s\nOS codename: %s\n"
         "Kernel: %s\nArchitecture: %s\nUptime: %llu seconds\n\n"
-        "Device identity\nInventory ID: %s\nBoard serial: %s\nBoard revision: %s\n"
+        "Device identity\nInventory ID: %s\nRaspberry Pi serial: %s\nBoard revision: %s\n"
         "OS machine ID: %s\nCPU signature: %s\n\n"
         "Network\nHostname: %s\nInterface: %s\nIP address: %s\nSSID: %s\n",
         generated, PRODUCT_VERSION, API_VERSION, BUILD_TIMESTAMP,
@@ -2542,7 +2538,7 @@ static enum MHD_Result serve_diagnostic_report(struct MHD_Connection *connection
         info.architecture[0] ? info.architecture : "Unavailable",
         (unsigned long long)info.uptime_seconds,
         info.inventory_id[0] ? info.inventory_id : "Unavailable",
-        info.board_serial[0] ? info.board_serial : "Unavailable",
+        info.pi_serial[0] ? info.pi_serial : "Unavailable",
         info.board_revision[0] ? info.board_revision : "Unavailable",
         info.machine_id[0] ? info.machine_id : "Unavailable",
         info.cpu_signature[0] ? info.cpu_signature : "Unavailable",
@@ -2565,7 +2561,7 @@ static enum MHD_Result serve_diagnostic_report(struct MHD_Connection *connection
         "Manufacturer ID: %s\nOEM ID: %s\nSerial: %s\nManufactured: %s\nCapacity: %llu bytes\nCID: %s\n\n"
         "Hardware health\nCPU temperature: %.1f C\nOLED: %s\nTouch sensor: %s\n"
         "RGB GPIO: %s\nRGB scene: %s\nRGB colour: %s\nRGB output: %s\n"
-        "RGB gpiochip0 lines: red %d, green %d, blue %d\nRGB wiring: common cathode\n"
+        "RGB GPIO pins: red 5, green 6, blue 13\nRGB wiring: common cathode\n"
         "RGB PWM: %d Hz, %d levels\nRGB GPIO write errors: %d\n"
         "RGB master: %s\nRGB maximum brightness: %d%%\nRGB channel gains: %d%% / %d%% / %d%%\n"
         "RGB idle off: %s\nRGB bedtime fade: %d minutes\n\n"
@@ -2602,7 +2598,6 @@ static enum MHD_Result serve_diagnostic_report(struct MHD_Connection *connection
         info.led_scene[0] ? info.led_scene : "Unavailable",
         info.led_colour[0] ? info.led_colour : "Unavailable",
         info.led_output[0] ? info.led_output : "Unavailable",
-        info.led_gpio_red, info.led_gpio_green, info.led_gpio_blue,
         info.led_pwm_hz, info.led_pwm_levels, info.led_write_errors,
         info.led_enabled ? "Enabled" : "Disabled", info.led_max_brightness,
         info.led_red_gain, info.led_green_gain, info.led_blue_gain,

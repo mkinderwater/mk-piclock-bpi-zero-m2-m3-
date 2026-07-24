@@ -1,21 +1,10 @@
-# mk-piclock v1.9.5 BPI-M2 Zero
+# mk-piclock v1.9.5
 
-mk-piclock is a native C bedside alarm clock for the Banana Pi M2 Zero running Armbian 26 Minimal. It drives a 256x64 SSD1322 OLED, MAX98357A I2S amplifier, speaker, TTP223B touch sensor, and optional RGB LED.
+mk-piclock is a native C bedside alarm clock for Raspberry Pi Zero and Zero 2 W. It drives a 256x64 SSD1322 OLED, MAX98357A I2S amplifier, speaker, TTP223B touch sensor, and optional RGB LED.
 
 The project was created for my daughter Rylie. It is designed to behave like a simple bedside appliance, not a general-purpose computer.
 
-## BPI-M2 Zero release
-
-- Dedicated Allwinner GPIO profile: OLED lines 0/2, touch line 21, RGB lines 7/8/9.
-- Armbian SPI configuration and a bundled MAX98357A I2S overlay.
-- Installer-enforced `mclk-fs = <256>` with post-install DTBO verification.
-- Mono MP3 storage with dual-mono stereo PCM playback for correct H2+/H3 I2S timing.
-- Persistent udev permissions for restricted SPI and GPIO service access.
-- Automatic MAX98357A ALSA selection.
-- BPI-specific install and pinout documentation.
-- Complete v1.9.5 Kids feature set retained.
-
-## Inherited v1.9.5 changes
+## What's new in v1.9.5
 
 - Rebuilt TrueType and OpenType clock rendering around a fixed-slot off-screen canvas.
 - Measured the final minute digit after OLED coverage quantization and anchored its last visible pixel to the shared X=253 date/music edge.
@@ -37,6 +26,7 @@ The project was created for my daughter Rylie. It is designed to behave like a s
 - Updated browser asset versions so the polished GUI loads without stale cached files.
 - Retained the production display and code cleanup introduced in v1.8.0.
 - Advanced HTTP API to 1.26 for Linux font discovery; private IPC remains 16.
+- Managed the MAX98357A SD / EN pin through BCM GPIO4 to silence the amplifier when playback is idle.
 
 ## Features
 
@@ -194,7 +184,7 @@ Before OLED rendering, the title and artist are filtered against the built-in 5x
 
 A batch of MP3 files may be uploaded at one time. A new upload is refused while any song from the current batch is queued or processing.
 
-The full selection is validated and staged before any job is queued. If staging or queueing fails, the staged files are rolled back instead of leaving a partial batch. This keeps upload validation and transcoding from competing for CPU, memory, and storage on the clock.
+The full selection is validated and staged before any job is queued. If staging or queueing fails, the staged files are rolled back instead of leaving a partial batch. This keeps upload validation and transcoding from competing for CPU, memory, and storage on the Raspberry Pi.
 
 **Clear Queue** deletes waiting jobs and their temporary source files. It does not interrupt the file currently transcoding.
 
@@ -281,20 +271,20 @@ The System page provides live diagnostics without launching external commands.
 
 #### Device identity
 
-- short Inventory ID derived from the board serial or OS machine ID
-- board serial when exposed by the kernel
-- board revision when exposed by the kernel
+- short Inventory ID derived from the Raspberry Pi board serial
+- full Raspberry Pi board serial
+- Raspberry Pi board revision
 - OS machine ID
 - CPU signature for processor identification
 
-Use the Inventory ID or board serial to track a physical clock. The OS machine ID can change after reimaging, and the CPU signature is not unique.
+Use the Inventory ID or Raspberry Pi serial to track a physical clock. The OS machine ID can change after reimaging, and the CPU signature is not unique.
 
-#### Release and Banana Pi platform
+#### Release and Raspberry Pi platform
 
 - installed release version
 - HTTP API version
 - API compile date and time
-- Banana Pi hardware model
+- Raspberry Pi model
 - operating system name
 - OS version and codename
 - kernel version
@@ -427,41 +417,55 @@ MP3 decoding, MP3 encoding, ZIP backup and restore, network inspection, platform
 
 The Makefile and installation steps use normal shell tools. This restriction applies to the installed runtime services.
 
-## Time and NTP on Armbian
+## Time and NTP on Raspberry Pi OS Trixie
 
 mk-piclock reads the Linux system clock. It does not contact an NTP server itself.
 
+Raspberry Pi OS Lite based on Debian 13 Trixie normally uses `systemd-timesyncd` for network time synchronization. Set the timezone and confirm synchronization during installation:
+
 ```bash
-timedatectl set-timezone America/Edmonton
-timedatectl set-ntp true
+sudo timedatectl set-timezone America/Edmonton
+sudo timedatectl set-ntp true
+
 timedatectl status
+timedatectl show -p NTPSynchronized
 ```
 
-The BPI-M2 Zero has no battery-backed real-time clock in this build. Correct time after a power loss depends on Linux restoring time and reaching a network time source.
+Expected results include:
+
+```text
+System clock synchronized: yes
+NTP service: active
+NTPSynchronized=yes
+```
+
+Without a battery-backed real-time clock, correct time after a power loss depends on the Pi restoring time and reaching a time source.
 
 ## Supported platform
 
+Recommended operating system:
+
 ```text
-Banana Pi M2 Zero
-Armbian 26 Minimal
-32-bit ARM current kernel
+Raspberry Pi OS Lite
+Debian 13 Trixie
 ```
 
-Required clock hardware:
+Recommended hardware:
 
+- Raspberry Pi Zero W or Zero 2 W
 - SSD1322 256x64 OLED
 - MAX98357A I2S amplifier
 - 4-ohm, 3-watt speaker
 - TTP223B touch sensor
 - common-cathode RGB LED with one resistor per colour channel
 
-See `pinouts.md` before applying power.
+See `pinouts.md` before applying power. The MAX98357A SD / EN pin connects to BCM GPIO4, physical pin 7, and `/boot/firmware/config.txt` uses `dtoverlay=max98357a,sdmode-pin=4`.
 
 ## Build dependencies
 
 ```bash
-apt-get update
-apt-get install --no-install-recommends -y \
+sudo apt update
+sudo apt install --no-install-recommends -y \
   build-essential \
   pkg-config \
   libgpiod-dev \
@@ -472,18 +476,20 @@ apt-get install --no-install-recommends -y \
   libmpg123-dev \
   libmp3lame-dev \
   libmicrohttpd-dev \
-  device-tree-compiler \
   unzip
 ```
 
+`libmp3lame-dev` provides the in-process MP3 encoder.
+
 ## Quick installation
 
-After configuring `/boot/armbianEnv.txt`, manually installing the included MAX98357A overlay, and rebooting as described in `INSTALL.md`:
+After configuring SPI and the MAX98357A overlay as described in `INSTALL.md`:
 
 ```bash
 make clean
 make -j2
 make install
+sudo systemctl restart mk-piclock-core.service mk-piclock-api.service
 ```
 
 Open:
@@ -492,7 +498,7 @@ Open:
 http://<clock-ip>:8080/
 ```
 
-Run `make install` as root. It does not use `sudo` or validate hardware, dependencies, boot settings, users, groups, or device availability.
+Do not run `sudo make install`. The Makefile invokes `sudo` only for privileged installation steps.
 
 ## Storage
 
@@ -528,7 +534,7 @@ sudo journalctl -f \
 
 ## Known limitations
 
-- The MAX98357A and speaker may make a small pop when audio starts or stops.
+- GPIO-controlled MAX98357A shutdown removes post-playback static and reduces idle hiss. A small transition click can still vary by amplifier module, speaker, power supply, and wiring.
 - **Clear Queue** removes waiting MP3 jobs but does not cancel the active transcode.
 - The clock has no built-in battery-backed real-time clock. Accurate time after startup depends on Linux time restoration or NTP. The GUI warns when the clock is not synchronized.
 - Restore accepts backup ZIP files generated by mk-piclock. Other ZIP compression formats are rejected.
@@ -541,12 +547,12 @@ sudo journalctl -f \
 ## Versions
 
 ```text
-Product:     1.9.5-bpi-m2-zero-r8
+Product:     1.9.5
 HTTP API:    1.26
 Private IPC: 16
 ```
 
-Install the core and API from the same release. `make install` does not modify Armbian boot settings or Device Tree overlays. Hardware configuration is completed manually before application installation. Installation replaces the complete web tree, and every GUI asset uses `Cache-Control: no-store`, preventing retired or cached files from surviving an upgrade.
+Install the core and API from the same release, then restart both services. Installation replaces the complete web tree, and every GUI asset uses `Cache-Control: no-store`, preventing retired or cached files from surviving an upgrade.
 
 ## Documentation
 

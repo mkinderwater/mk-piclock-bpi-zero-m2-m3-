@@ -63,7 +63,7 @@ export async function mount(ctx) {
         ctx.setText('#diag-uptime', uptime(data.uptime_seconds));
 
         ctx.setText('#diag-inventory-id', available(data.inventory_id));
-        ctx.setText('#diag-board-serial', available(data.board_serial || data.pi_serial));
+        ctx.setText('#diag-pi-serial', available(data.pi_serial));
         ctx.setText('#diag-board-revision', available(data.board_revision));
         ctx.setText('#diag-machine-id', available(data.machine_id));
         ctx.setText('#diag-cpu-signature', available(data.cpu_signature));

@@ -3,7 +3,7 @@
   "info": {
     "title": "mk-piclock API",
     "version": "1.26",
-    "description": "Local HTTP API for mk-piclock 1.9.5 BPI-M2 Zero. A simple optional plaintext password can protect API routes on the trusted home network."
+    "description": "Local HTTP API for mk-piclock 1.9.5. A simple optional plaintext password can protect API routes on the trusted home network."
   },
   "servers": [
     {
@@ -2148,12 +2148,8 @@
                     "hardware_model": {
                       "type": "string"
                     },
-                    "board_serial": {
-                      "type": "string"
-                    },
                     "pi_serial": {
-                      "type": "string",
-                      "description": "Compatibility alias for board_serial."
+                      "type": "string"
                     },
                     "board_revision": {
                       "type": "string"

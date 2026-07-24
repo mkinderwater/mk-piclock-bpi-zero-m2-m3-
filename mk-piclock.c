@@ -1,7 +1,7 @@
 /*
   mk-piclock.c
 
-  Banana Pi M2 Zero alarm clock core daemon.
+  Private Raspberry Pi alarm clock core daemon.
 
   Features:
     - SSD1322 256x64 OLED over /dev/spidev0.0
@@ -47,7 +47,6 @@
 
 #include <gpiod.h>
 
-#include "hardware_profile.h"
 #include "ipc_protocol.h"
 #include "led_control.h"
 #include "asset_format.h"
@@ -58,7 +57,7 @@
 #define write_all mp_write_full
 
 #define APP_NAME "mk-piclock-core"
-#define APP_VERSION MP_PRODUCT_VERSION
+#define APP_VERSION "1.9.5"
 
 #define LED_PROFILE(fx, level, seconds, r1, g1, b1, r2, g2, b2) \
     { .effect = (fx), .brightness = (level), .cycle_seconds = (seconds), .reserved = 0, \
@@ -89,7 +88,7 @@
 #define LOG_VIEW_LINES 200
 
 
-#define OLED_SPI_DEV MP_OLED_SPI_DEV
+#define OLED_SPI_DEV "/dev/spidev0.0"
 #define OLED_W 256
 #define OLED_H 64
 #define OLED_ROW_BYTES (OLED_W / 2)
@@ -109,10 +108,10 @@
 #define MESSAGE_DELAY_MAX_SECONDS 60
 
 
-#define GPIO_CHIP MP_GPIO_CHIP
-#define GPIO_DC MP_GPIO_OLED_DC
-#define GPIO_RST MP_GPIO_OLED_RST
-#define GPIO_TOUCH MP_GPIO_TOUCH
+#define GPIO_CHIP "/dev/gpiochip0"
+#define GPIO_DC 25
+#define GPIO_RST 27
+#define GPIO_TOUCH 20
 #define TOUCH_POLL_MS 20u
 #define TOUCH_DEBOUNCE_MS 50u
 #define TOUCH_LONG_PRESS_MS 3000u
@@ -146,7 +145,9 @@
 #define CLOCK_IMAGE_HEIGHT (CLOCK_IMAGE_BOTTOM_PIXEL - CLOCK_IMAGE_Y + 1)
 #define CLOCK_IMAGE_FONT_GAP CLOCK_EDGE_PADDING
 #define CLOCK_STATUS_TEXT_X CLOCK_EDGE_PADDING
-#define CLOCK_STATUS_TEXT_RIGHT_GAP 5
+#define CLOCK_STATUS_SEPARATOR_LEFT_GAP CLOCK_EDGE_PADDING
+#define CLOCK_STATUS_SEPARATOR_RIGHT_GAP 5
+#define CLOCK_STATUS_SEPARATOR_LEVEL CLOCK_SECONDS_LINE_LEVEL
 #define SONG_METADATA_TEXT_MAX (MP_ID3_TEXT_MAX * 2 + 4)
 #define SONG_SCROLL_SPEED_PX_PER_SEC 18u
 #define SONG_SCROLL_GAP_PX 24
@@ -2241,7 +2242,11 @@ static int draw_status_labels(const char *alarm_label, int alarm_active) {
     int width = text5x7_width(label, 1);
     draw_text5x7(CLOCK_STATUS_TEXT_X, y, 1, label, alarm_active ? 15 : 11);
 
-    return CLOCK_STATUS_TEXT_X + width + CLOCK_STATUS_TEXT_RIGHT_GAP;
+    int separator_x = CLOCK_STATUS_TEXT_X + width + CLOCK_STATUS_SEPARATOR_LEFT_GAP;
+    for (int line_y = CLOCK_SECONDS_LINE_Y; line_y < OLED_H; line_y++)
+        oled_set_px(separator_x, line_y, CLOCK_STATUS_SEPARATOR_LEVEL);
+
+    return separator_x + CLOCK_STATUS_SEPARATOR_RIGHT_GAP;
 }
 
 static void draw_startup_screen(void) {
@@ -3667,58 +3672,6 @@ static int choose_playable_story(const char *requested, char *file, size_t file_
     return choose_playable_library(STORY_DIR, requested, file, file_len, path, path_len);
 }
 
-static int open_audio_pcm(snd_pcm_t **pcm, char *device_name, size_t device_name_len) {
-    if (!pcm || !device_name || device_name_len == 0) return -EINVAL;
-    *pcm = NULL;
-    device_name[0] = '\0';
-
-    const char *configured = getenv("MK_PICLOCK_ALSA_DEVICE");
-    if (configured && configured[0]) {
-        int rc = snd_pcm_open(pcm, configured, SND_PCM_STREAM_PLAYBACK, 0);
-        if (rc >= 0) {
-            safe_str(device_name, device_name_len, configured);
-            return 0;
-        }
-        app_log("audio", "Configured ALSA device %s failed: %s; searching for %s",
-                configured, snd_strerror(rc), MP_ALSA_CARD_MATCH);
-    }
-
-    int card = -1;
-    while (snd_card_next(&card) >= 0 && card >= 0) {
-        char control_name[32];
-        snprintf(control_name, sizeof(control_name), "hw:%d", card);
-        snd_ctl_t *control = NULL;
-        if (snd_ctl_open(&control, control_name, 0) < 0) continue;
-
-        snd_ctl_card_info_t *card_info;
-        snd_ctl_card_info_alloca(&card_info);
-        int matched = 0;
-        if (snd_ctl_card_info(control, card_info) >= 0) {
-            const char *id = snd_ctl_card_info_get_id(card_info);
-            const char *name = snd_ctl_card_info_get_name(card_info);
-            const char *longname = snd_ctl_card_info_get_longname(card_info);
-            matched = (id && strcasestr(id, MP_ALSA_CARD_MATCH)) ||
-                      (name && strcasestr(name, MP_ALSA_CARD_MATCH)) ||
-                      (longname && strcasestr(longname, MP_ALSA_CARD_MATCH));
-        }
-        snd_ctl_close(control);
-
-        if (matched) {
-            char candidate[32];
-            snprintf(candidate, sizeof(candidate), "plughw:%d,0", card);
-            int rc = snd_pcm_open(pcm, candidate, SND_PCM_STREAM_PLAYBACK, 0);
-            if (rc >= 0) {
-                safe_str(device_name, device_name_len, candidate);
-                return 0;
-            }
-        }
-    }
-
-    int rc = snd_pcm_open(pcm, "default", SND_PCM_STREAM_PLAYBACK, 0);
-    if (rc >= 0) safe_str(device_name, device_name_len, "default");
-    return rc;
-}
-
 static void *audio_thread_main(void *arg) {
     struct audio_play_request *req = (struct audio_play_request *)arg;
     mpg123_handle *mh = NULL;
@@ -3735,12 +3688,7 @@ static void *audio_thread_main(void *arg) {
 
     mh = mpg123_new(NULL, &err);
     if (!mh) goto done;
-    long decoder_flags = MPG123_QUIET;
-#if MP_AUDIO_FORCE_STEREO
-    /* The H2+/H3 I2S path requires a standard two-slot frame. */
-    decoder_flags |= MPG123_FORCE_STEREO;
-#endif
-    mpg123_param(mh, MPG123_ADD_FLAGS, decoder_flags, 0.0);
+    mpg123_param(mh, MPG123_ADD_FLAGS, MPG123_QUIET, 0.0);
     if (mpg123_open(mh, req->path) != MPG123_OK) goto done;
     if (mpg123_getformat(mh, &rate, &channels, &enc) != MPG123_OK) goto done;
     if (channels < 1 || channels > 2 || rate <= 0) goto done;
@@ -3761,13 +3709,7 @@ static void *audio_thread_main(void *arg) {
         alarm_volume_state_set(1, req->start_volume);
     }
 
-    char pcm_device[64];
-    int pcm_rc = open_audio_pcm(&pcm, pcm_device, sizeof(pcm_device));
-    if (pcm_rc < 0) {
-        app_log("audio", "Unable to open an ALSA playback device: %s", snd_strerror(pcm_rc));
-        goto done;
-    }
-    app_log("audio", "Using ALSA playback device %s", pcm_device);
+    if (snd_pcm_open(&pcm, "default", SND_PCM_STREAM_PLAYBACK, 0) < 0) goto done;
     if (snd_pcm_set_params(pcm,
                            SND_PCM_FORMAT_S16_LE,
                            SND_PCM_ACCESS_RW_INTERLEAVED,
@@ -5907,18 +5849,18 @@ int main(void) {
         save_config();
         app_log("display", "Applied the default clock font selection");
     }
-    app_log("system", "mk-piclock %s starting on %s", APP_VERSION, MP_PLATFORM_PROFILE);
+    app_log("system", "mk-piclock %s starting", APP_VERSION);
 
     int touch_available = (touch_init() == 0);
-    if (touch_available) app_log("system", "TTP223B touch input initialized on gpiochip0 line %d", GPIO_TOUCH);
-    else app_log("system", "TTP223B touch input unavailable on gpiochip0 line %d", GPIO_TOUCH);
+    if (touch_available) app_log("system", "TTP223B touch input initialized on GPIO %d", GPIO_TOUCH);
+    else app_log("system", "TTP223B touch input unavailable on GPIO %d", GPIO_TOUCH);
 
     int led_available = (mp_led_init() == 0);
     if (led_available)
-        app_log("system", "Common-cathode RGB LED initialized on gpiochip0 lines %d/%d/%d",
+        app_log("system", "Common-cathode RGB LED initialized on GPIO %d/%d/%d",
                 MP_LED_GPIO_RED, MP_LED_GPIO_GREEN, MP_LED_GPIO_BLUE);
     else
-        app_log("system", "RGB LED unavailable on gpiochip0 lines %d/%d/%d",
+        app_log("system", "RGB LED unavailable on GPIO %d/%d/%d",
                 MP_LED_GPIO_RED, MP_LED_GPIO_GREEN, MP_LED_GPIO_BLUE);
     update_led_scene();
 

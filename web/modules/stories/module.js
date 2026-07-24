@@ -1,4 +1,4 @@
-import {audioTrackFacts} from '/assets/js/audio-library.js?v=1.9.5-bpi-m2-zero-r8';
+import {audioTrackFacts} from '/assets/js/audio-library.js?v=1.9.5';
 
 export async function mount(ctx) {
     const renderStatus = status => {
