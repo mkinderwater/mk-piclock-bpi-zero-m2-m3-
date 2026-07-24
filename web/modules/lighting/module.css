@@ -1,0 +1,31 @@
+.lighting-current { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 8px 0; }
+.lighting-live-swatch, .lighting-swatch {
+    display: inline-block;
+    width: 28px;
+    height: 28px;
+    border: 1px solid rgba(0,0,0,.32);
+    border-radius: 50%;
+    background: #000;
+    box-shadow: inset 0 0 0 2px rgba(255,255,255,.3);
+}
+.lighting-grid { display: grid; gap: var(--section-gap); }
+.lighting-summary { display: flex; align-items: center; gap: 8px; margin-top: 10px; color: var(--muted); font-size: 12px; }
+.lighting-fields, .lighting-global-grid, .lighting-calibration-grid { display: grid; gap: 10px; margin-top: 12px; }
+.lighting-colours { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.lighting-toggle-grid { display: grid; gap: 8px; margin-top: 2px; }
+.lighting-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 12px; }
+.lighting-profile-actions { grid-template-columns: repeat(3, 1fr); }
+.lighting-test-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-top: 12px; }
+.lighting-effect-note { margin: -4px 0 0; }
+@media (min-width: 760px) {
+    .lighting-grid { grid-template-columns: 1fr 1fr; }
+    .lighting-global-grid { grid-template-columns: 1fr 1fr; }
+    .lighting-calibration-grid { grid-template-columns: repeat(3, 1fr); }
+    .lighting-toggle-grid { grid-template-columns: 1fr 1fr; }
+}
+@media (max-width: 560px) {
+    .lighting-test-row, .lighting-profile-actions { grid-template-columns: 1fr 1fr; }
+}
+@media (max-width: 430px) {
+    .lighting-colours, .lighting-actions, .lighting-test-row, .lighting-profile-actions { grid-template-columns: 1fr; }
+}
