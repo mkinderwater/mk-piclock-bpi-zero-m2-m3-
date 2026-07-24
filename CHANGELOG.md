@@ -1,4 +1,4 @@
-## v1.9.5-bpi-m2-zero-r5 - 2026-07-23
+## v1.9.5-bpi-m2-zero-r8 - 2026-07-23
 
 ### Trust-the-instructions installer
 

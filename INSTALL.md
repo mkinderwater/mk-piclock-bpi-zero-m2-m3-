@@ -4,7 +4,7 @@ This release ports mk-piclock Kids to the Banana Pi M2 Zero running Armbian 26 M
 
 | Product | HTTP API | Private IPC |
 |:--|:--|:--|
-| `1.9.5-bpi-m2-zero-r5` | `1.26` | `16` |
+| `1.9.5-bpi-m2-zero-r8` | `1.26` | `16` |
 
 ## Supported platform
 
@@ -81,9 +81,9 @@ Do not add Raspberry Pi settings such as `dtparam=`, `dtoverlay=`, or `gpu_mem=`
 From another computer:
 
 ```bash
-scp mk-piclock-v1.9.5-bpi-m2-zero-r5-release.zip \
+scp mk-piclock-v1.9.5-bpi-m2-zero-r8-release.zip \
   root@<clock-ip>:/root/
-scp mk-piclock-v1.9.5-bpi-m2-zero-r5-release.zip.sha256 \
+scp mk-piclock-v1.9.5-bpi-m2-zero-r8-release.zip.sha256 \
   root@<clock-ip>:/root/
 ```
 
@@ -91,10 +91,10 @@ On the clock:
 
 ```bash
 cd /root
-sha256sum -c mk-piclock-v1.9.5-bpi-m2-zero-r5-release.zip.sha256
-rm -rf mk-piclock-v1.9.5-bpi-m2-zero-r5
-unzip mk-piclock-v1.9.5-bpi-m2-zero-r5-release.zip
-cd mk-piclock-v1.9.5-bpi-m2-zero-r5
+sha256sum -c mk-piclock-v1.9.5-bpi-m2-zero-r8-release.zip.sha256
+rm -rf mk-piclock-v1.9.5-bpi-m2-zero-r8
+unzip mk-piclock-v1.9.5-bpi-m2-zero-r8-release.zip
+cd mk-piclock-v1.9.5-bpi-m2-zero-r8
 ```
 
 ## 4. Install the MAX98357A overlay manually
@@ -408,7 +408,7 @@ Confirm no clock-ratio error occurred:
 dmesg | grep -Ei 'unsupported oversample|i2s|asoc'
 ```
 
-The current release must also be installed so mono MP3 files are expanded to two-channel PCM during playback. Rebuild and reinstall from this R5 package if an older BPI binary remains.
+The current release must also be installed so mono MP3 files are expanded to two-channel PCM during playback. Rebuild and reinstall from this R8 package if an older BPI binary remains.
 
 ### Touch unavailable
 

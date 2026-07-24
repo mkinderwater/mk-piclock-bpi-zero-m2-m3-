@@ -541,7 +541,7 @@ sudo journalctl -f \
 ## Versions
 
 ```text
-Product:     1.9.5-bpi-m2-zero-r5
+Product:     1.9.5-bpi-m2-zero-r8
 HTTP API:    1.26
 Private IPC: 16
 ```

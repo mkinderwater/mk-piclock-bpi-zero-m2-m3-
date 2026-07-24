@@ -146,9 +146,7 @@
 #define CLOCK_IMAGE_HEIGHT (CLOCK_IMAGE_BOTTOM_PIXEL - CLOCK_IMAGE_Y + 1)
 #define CLOCK_IMAGE_FONT_GAP CLOCK_EDGE_PADDING
 #define CLOCK_STATUS_TEXT_X CLOCK_EDGE_PADDING
-#define CLOCK_STATUS_SEPARATOR_LEFT_GAP CLOCK_EDGE_PADDING
-#define CLOCK_STATUS_SEPARATOR_RIGHT_GAP 5
-#define CLOCK_STATUS_SEPARATOR_LEVEL CLOCK_SECONDS_LINE_LEVEL
+#define CLOCK_STATUS_TEXT_RIGHT_GAP 5
 #define SONG_METADATA_TEXT_MAX (MP_ID3_TEXT_MAX * 2 + 4)
 #define SONG_SCROLL_SPEED_PX_PER_SEC 18u
 #define SONG_SCROLL_GAP_PX 24
@@ -2243,11 +2241,7 @@ static int draw_status_labels(const char *alarm_label, int alarm_active) {
     int width = text5x7_width(label, 1);
     draw_text5x7(CLOCK_STATUS_TEXT_X, y, 1, label, alarm_active ? 15 : 11);
 
-    int separator_x = CLOCK_STATUS_TEXT_X + width + CLOCK_STATUS_SEPARATOR_LEFT_GAP;
-    for (int line_y = CLOCK_SECONDS_LINE_Y; line_y < OLED_H; line_y++)
-        oled_set_px(separator_x, line_y, CLOCK_STATUS_SEPARATOR_LEVEL);
-
-    return separator_x + CLOCK_STATUS_SEPARATOR_RIGHT_GAP;
+    return CLOCK_STATUS_TEXT_X + width + CLOCK_STATUS_TEXT_RIGHT_GAP;
 }
 
 static void draw_startup_screen(void) {

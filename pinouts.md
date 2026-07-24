@@ -8,13 +8,13 @@ The application uses `/dev/gpiochip0` line offsets, not Raspberry Pi BCM numbers
 
 | Device | Signal | BPI signal | gpiochip0 line | Physical pin | Direction |
 |:--|:--|:--|--:|--:|:--|
-| SSD1322 OLED | VCC | 3.3 V | - | 1 | Board to OLED |
-| SSD1322 OLED | GND | Ground | - | 6 | Common ground |
-| SSD1322 OLED | DIN / MOSI | PC0 / SPI0 MOSI | 64, SPI-owned | 19 | Board to OLED |
-| SSD1322 OLED | CLK | PC2 / SPI0 clock | 66, SPI-owned | 23 | Board to OLED |
-| SSD1322 OLED | CS | PC3 / SPI0 CS0 | 67, SPI-owned | 24 | Board to OLED |
-| SSD1322 OLED | DC / A0 | PA2 | 2 | 22 | Board to OLED |
-| SSD1322 OLED | RST / RES | PA0 | 0 | 13 | Board to OLED |
+| SSD1322 OLED | Pin 2 VCC_IN | 3.3 V | - | 1 | Board to OLED |
+| SSD1322 OLED | Pin 1 VSS | Ground | - | 6 | Common ground |
+| SSD1322 OLED | Pin 5 D1 / DIN | PC0 / SPI0 MOSI | 64, SPI-owned | 19 | Board to OLED |
+| SSD1322 OLED | Pin 4 D0 / CLK | PC2 / SPI0 clock | 66, SPI-owned | 23 | Board to OLED |
+| SSD1322 OLED | Pin 16 CS# | PC3 / SPI0 CS0 | 67, SPI-owned | 24 | Board to OLED |
+| SSD1322 OLED | Pin 14 D/C# | PA2 | 2 | 22 | Board to OLED |
+| SSD1322 OLED | Pin 15 RES# | PA0 | 0 | 13 | Board to OLED |
 | MAX98357A | VIN | 5 V | - | 2 | Board to amplifier |
 | MAX98357A | GND | Ground | - | 14 | Common ground |
 | MAX98357A | BCLK | PA19 / I2S0 BCLK | 19, I2S-owned | 27 | Board to amplifier |
@@ -60,22 +60,50 @@ TTP223B GND    <- GND        (39) (40) PA20          -> MAX98357A DIN
 
 ## SSD1322 OLED
 
+This release documents the confirmed smaller 3.12-inch 256x64 SSD1322 module with a numbered 16-pin header. Follow the numbers printed on the OLED PCB. Do not infer pin 1 from the display orientation alone.
+
+### OLED pins 1 through 16
+
+| OLED pin | OLED signal | BPI-M2 Zero connection | Physical pin | Use |
+|---:|:--|:--|---:|:--|
+| 1 | VSS | Ground | 6 | Connected |
+| 2 | VCC_IN | 3.3 V | 1 | Connected |
+| 3 | NC | No connection | - | Leave disconnected |
+| 4 | D0 / CLK | PC2 / SPI0 SCLK | 23 | Connected |
+| 5 | D1 / DIN | PC0 / SPI0 MOSI | 19 | Connected |
+| 6 | NC | No connection | - | Leave disconnected |
+| 7 | NC | No connection | - | Leave disconnected |
+| 8 | NC | No connection | - | Leave disconnected |
+| 9 | NC | No connection | - | Leave disconnected |
+| 10 | NC | No connection | - | Leave disconnected |
+| 11 | NC | No connection | - | Leave disconnected |
+| 12 | NC | No connection | - | Leave disconnected |
+| 13 | NC | No connection | - | Leave disconnected |
+| 14 | D/C# | PA2 / gpiochip0 line 2 | 22 | Connected |
+| 15 | RES# | PA0 / gpiochip0 line 0 | 13 | Connected |
+| 16 | CS# | PC3 / SPI0 CS0 | 24 | Connected |
+
+Exact connected wiring:
+
+```text
+OLED pin 1  VSS      -> BPI ground, physical pin 6
+OLED pin 2  VCC_IN   -> BPI 3.3 V, physical pin 1
+OLED pin 4  D0/CLK   -> PC2 / SPI0 SCLK, physical pin 23
+OLED pin 5  D1/DIN   -> PC0 / SPI0 MOSI, physical pin 19
+OLED pin 14 D/C#     -> PA2 / gpiochip0 line 2, physical pin 22
+OLED pin 15 RES#     -> PA0 / gpiochip0 line 0, physical pin 13
+OLED pin 16 CS#      -> PC3 / SPI0 CS0, physical pin 24
+```
+
 The core opens:
 
 ```text
 /dev/spidev0.0
 ```
 
-Software-controlled lines:
+The OLED does not use MISO. Leave BPI physical pin 21 disconnected unless another SPI device requires it.
 
-```text
-DC:    /dev/gpiochip0 line 2, PA2, physical pin 22
-RESET: /dev/gpiochip0 line 0, PA0, physical pin 13
-```
-
-The OLED does not use MISO. Leave physical pin 21 disconnected unless another SPI device requires it.
-
-Power the OLED at the voltage required by the specific module. This build assumes the tested module accepts 3.3 V logic and is powered from 3.3 V.
+This mapping is for the confirmed mk-piclock OLED. Other SSD1322 boards can use a different header order. Power this module from 3.3 V and configure it for 4-wire SPI.
 
 ## MAX98357A amplifier
 
@@ -136,9 +164,11 @@ Do not connect USB power at the same time as a header power supply.
 
 - Confirm pin 1 orientation.
 - Confirm every module shares ground.
-- Confirm OLED VCC and TTP223B VCC are not on GPIO lines.
-- Confirm OLED DC is physical pin 22 and reset is physical pin 13.
-- Confirm OLED CS is physical pin 24.
+- Confirm OLED pin 1 is ground and OLED pin 2 is 3.3 V.
+- Confirm OLED pins 3 and 6 through 13 are disconnected.
+- Confirm OLED pin 4 is physical pin 23 and OLED pin 5 is physical pin 19.
+- Confirm OLED pin 14 is physical pin 22, pin 15 is physical pin 13, and pin 16 is physical pin 24.
+- Confirm TTP223B VCC is not on a GPIO line.
 - Confirm amplifier BCLK, LRC, and DIN are physical pins 27, 28, and 40.
 - Confirm physical pin 38 is reserved for touch.
 - Confirm the RGB LED is common-cathode and each colour has a resistor.

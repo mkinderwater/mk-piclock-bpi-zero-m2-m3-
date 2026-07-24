@@ -1,8 +1,21 @@
-# mk-piclock v1.9.5 BPI-M2 Zero R5 Release Notes
+# mk-piclock v1.9.5 BPI-M2 Zero R8 Release Notes
 
-This package ports the complete mk-piclock Kids v1.9.5 application to the Banana Pi M2 Zero and Armbian 26 Minimal.
+This package ports the complete mk-piclock Kids v1.9.5 application to the Banana Pi M2 Zero and Armbian 26 Minimal. It is based on R5 behavior, includes the R7 OLED pin documentation, and does not include the rejected R6 fade changes.
 
-## R5 installer scope
+## R8 footer cleanup
+
+- Removed the vertical separator after the OLED alarm indicator.
+- Preserved a five-pixel gap before the right-aligned date or music metadata.
+- No clock, alarm, audio, pinout, or installer behavior changed.
+
+## R7 OLED documentation
+
+- `pinouts.md` now identifies all OLED header positions from pin 1 through pin 16.
+- The confirmed connected pins are 1, 2, 4, 5, 14, 15, and 16.
+- Pin 3 and pins 6 through 13 remain disconnected.
+- The table includes each matching BPI physical pin, SoC signal, and gpiochip line.
+
+## Installer scope retained from R5
 
 - `make install` performs no prerequisite, board, boot, overlay, device, dependency, user, or group checks.
 - The root-only install path uses `systemd-sysusers` declaratively instead of conditional shell probes.
@@ -33,7 +46,7 @@ This package ports the complete mk-piclock Kids v1.9.5 application to the Banana
 All v1.9.5 clock, alarm, story, image, music, lighting, diagnostics, backup, GUI, API, and IPC behavior is retained.
 
 ```text
-Product:     1.9.5-bpi-m2-zero-r5
+Product:     1.9.5-bpi-m2-zero-r8
 HTTP API:    1.26
 Private IPC: 16
 ```
