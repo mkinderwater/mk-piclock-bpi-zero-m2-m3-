@@ -1,7 +1,7 @@
 /*
   mk-piclock.c
 
-  Private Raspberry Pi alarm clock core daemon.
+  Banana Pi M2 Zero alarm clock core daemon.
 
   Features:
     - SSD1322 256x64 OLED over /dev/spidev0.0
@@ -47,6 +47,7 @@
 
 #include <gpiod.h>
 
+#include "hardware_profile.h"
 #include "ipc_protocol.h"
 #include "led_control.h"
 #include "asset_format.h"
@@ -57,7 +58,7 @@
 #define write_all mp_write_full
 
 #define APP_NAME "mk-piclock-core"
-#define APP_VERSION "1.9.5"
+#define APP_VERSION MP_PRODUCT_VERSION
 
 #define LED_PROFILE(fx, level, seconds, r1, g1, b1, r2, g2, b2) \
     { .effect = (fx), .brightness = (level), .cycle_seconds = (seconds), .reserved = 0, \
@@ -88,30 +89,39 @@
 #define LOG_VIEW_LINES 200
 
 
-#define OLED_SPI_DEV "/dev/spidev0.0"
+#define OLED_SPI_DEV MP_OLED_SPI_DEV
 #define OLED_W 256
 #define OLED_H 64
 #define OLED_ROW_BYTES (OLED_W / 2)
 #define OLED_FB_BYTES ((OLED_W * OLED_H) / 2)
+#define OLED_EDGE_PADDING 2
 #define SPI_SPEED_HZ 4000000
 #define SPI_CHUNK 4096
 
-#define MESSAGE_TEXT_X 70
-#define MESSAGE_TEXT_W (OLED_W - MESSAGE_TEXT_X - 4)
+#define MESSAGE_IMAGE_X OLED_EDGE_PADDING
+#define MESSAGE_IMAGE_Y 8
+#define MESSAGE_IMAGE_WIDTH 96
+#define MESSAGE_IMAGE_HEIGHT 48
+#define MESSAGE_IMAGE_TEXT_GAP 8
+#define MESSAGE_TEXT_RIGHT_PADDING 6
+#define MESSAGE_TEXT_X (MESSAGE_IMAGE_X + MESSAGE_IMAGE_WIDTH + MESSAGE_IMAGE_TEXT_GAP)
+#define MESSAGE_TEXT_Y 8
+#define MESSAGE_TEXT_W (OLED_W - MESSAGE_TEXT_X - MESSAGE_TEXT_RIGHT_PADDING)
+#define MESSAGE_TEXT_H 48
 #define MESSAGE_MAX_LINES 3
 #define MESSAGE_LINE_CHARS 64
 #define MESSAGE_INPUT_MAX_CHARS 180
-#define MESSAGE_FALLBACK_SCALE 2
-#define MESSAGE_TTF_MIN_PX 12
-#define MESSAGE_TTF_MAX_PX 18
+#define MESSAGE_FALLBACK_SCALE 1
+#define MESSAGE_TTF_MIN_PX 9
+#define MESSAGE_TTF_MAX_PX 12
 #define MESSAGE_DEFAULT_DURATION_SECONDS 30
 #define MESSAGE_DELAY_MAX_SECONDS 60
 
 
-#define GPIO_CHIP "/dev/gpiochip0"
-#define GPIO_DC 25
-#define GPIO_RST 27
-#define GPIO_TOUCH 20
+#define GPIO_CHIP MP_GPIO_CHIP
+#define GPIO_DC MP_GPIO_OLED_DC
+#define GPIO_RST MP_GPIO_OLED_RST
+#define GPIO_TOUCH MP_GPIO_TOUCH
 #define TOUCH_POLL_MS 20u
 #define TOUCH_DEBOUNCE_MS 50u
 #define TOUCH_LONG_PRESS_MS 3000u
@@ -134,20 +144,18 @@
 #define CLOCK_TIME_Y_OFFSET -7
 #define CLOCK_FOOTER_H 11
 #define CLOCK_FOOTER_TEXT_Y (OLED_H - 9)
-#define CLOCK_EDGE_PADDING 2
+#define CLOCK_EDGE_PADDING OLED_EDGE_PADDING
 #define CLOCK_CONTENT_RIGHT_PIXEL (OLED_W - CLOCK_EDGE_PADDING - 1)
 #define CLOCK_SECONDS_LINE_Y (OLED_H - CLOCK_FOOTER_H - 1)
 #define CLOCK_SECONDS_LINE_LEVEL 12
-#define CLOCK_IMAGE_X CLOCK_EDGE_PADDING
+#define CLOCK_STATUS_TEXT_X CLOCK_EDGE_PADDING
+#define CLOCK_IMAGE_X CLOCK_STATUS_TEXT_X
 #define CLOCK_IMAGE_Y CLOCK_EDGE_PADDING
-#define CLOCK_IMAGE_MAX_WIDTH MP_IMAGE_WIDTH
+#define CLOCK_IMAGE_MAX_WIDTH 96
 #define CLOCK_IMAGE_BOTTOM_PIXEL (CLOCK_SECONDS_LINE_Y - CLOCK_EDGE_PADDING - 1)
 #define CLOCK_IMAGE_HEIGHT (CLOCK_IMAGE_BOTTOM_PIXEL - CLOCK_IMAGE_Y + 1)
 #define CLOCK_IMAGE_FONT_GAP CLOCK_EDGE_PADDING
-#define CLOCK_STATUS_TEXT_X CLOCK_EDGE_PADDING
-#define CLOCK_STATUS_SEPARATOR_LEFT_GAP CLOCK_EDGE_PADDING
-#define CLOCK_STATUS_SEPARATOR_RIGHT_GAP 5
-#define CLOCK_STATUS_SEPARATOR_LEVEL CLOCK_SECONDS_LINE_LEVEL
+#define CLOCK_STATUS_CONTENT_GAP 7
 #define SONG_METADATA_TEXT_MAX (MP_ID3_TEXT_MAX * 2 + 4)
 #define SONG_SCROLL_SPEED_PX_PER_SEC 18u
 #define SONG_SCROLL_GAP_PX 24
@@ -155,6 +163,24 @@
 
 #if CLOCK_STATUS_TEXT_X != CLOCK_EDGE_PADDING
 #error "Alarm footer left padding must use CLOCK_EDGE_PADDING"
+#endif
+#if CLOCK_IMAGE_X != CLOCK_STATUS_TEXT_X
+#error "Clock artwork and ALARM text must share the same left pixel"
+#endif
+#if MESSAGE_IMAGE_X != CLOCK_STATUS_TEXT_X
+#error "Message artwork and ALARM text must share the same left pixel"
+#endif
+#if MESSAGE_IMAGE_X != CLOCK_IMAGE_X || MESSAGE_IMAGE_Y != 8
+#error "Message artwork must preserve X=2 alignment and Y=8 placement"
+#endif
+#if MESSAGE_IMAGE_WIDTH != CLOCK_IMAGE_MAX_WIDTH || MESSAGE_IMAGE_HEIGHT != CLOCK_IMAGE_HEIGHT
+#error "Message artwork must preserve the normal 96x48 clock image viewport"
+#endif
+#if MESSAGE_TEXT_X != 106 || MESSAGE_TEXT_Y != 8 || MESSAGE_TEXT_W != 144 || MESSAGE_TEXT_H != 48
+#error "Message text viewport must remain 144x48 at X=106, Y=8"
+#endif
+#if MESSAGE_TTF_MIN_PX != 9 || MESSAGE_TTF_MAX_PX != 12 || MESSAGE_FALLBACK_SCALE != 1
+#error "Message typography must remain independent and compact"
 #endif
 
 
@@ -166,8 +192,18 @@
 static volatile sig_atomic_t g_running = 1;
 static time_t g_start_time = 0;
 static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
-static char g_footer_alarm_label[32] = "ALARM OFF";
+static char g_footer_alarm_label[32] = "";
 static int g_footer_content_min_x = CLOCK_STATUS_TEXT_X;
+
+struct clock_tick_cache {
+    uint8_t colon_off_fb[OLED_FB_BYTES];
+    uint8_t colon_on_fb[OLED_FB_BYTES];
+    int valid;
+};
+
+static struct clock_tick_cache g_clock_tick_cache = {
+    .valid = 0
+};
 
 struct rotating_image_state {
     char file[IMAGE_FILE_MAX];
@@ -201,7 +237,7 @@ struct alarm_slot {
     int weekdays;          /* bit 0 Sunday through bit 6 Saturday */
     int start_volume;      /* 0..100 */
     int end_volume;        /* 0..100 */
-    int fired_yday;
+    int last_fired_date;   /* local YYYYMMDD, persisted before playback starts */
     char music_file[MUSIC_FILE_MAX]; /* empty = random uploaded MP3 */
 };
 
@@ -251,6 +287,7 @@ struct app_state {
     int alarm_active;             /* 1 only while an alarm MP3 is currently playing */
     int alarm_volume_percent;     /* current alarm ramp volume, 0..100 */
     long long last_successful_alarm;
+    int alarm_replay_guard_migrated;
     struct alarm_slot alarms[MAX_ALARMS];
     struct mp_led_profile led_profiles[MP_LED_SCENE_COUNT];
     struct mp_led_global_settings led_settings;
@@ -313,6 +350,7 @@ static struct app_state g_state = {
     .alarm_active = 0,
     .alarm_volume_percent = 0,
     .last_successful_alarm = 0,
+    .alarm_replay_guard_migrated = 0,
     .led_profiles = {
         [MP_LED_SCENE_ALARM] = LED_PROFILE(MP_LED_EFFECT_FADE, 70, 8, 255, 0, 0, 255, 160, 0),
         [MP_LED_SCENE_BEDTIME] = LED_PROFILE(MP_LED_EFFECT_SOLID, 3, 8, 255, 48, 0, 255, 48, 0),
@@ -655,6 +693,15 @@ static int clamp_int(int v, int lo, int hi) {
     return v;
 }
 
+static int local_date_key(const struct tm *tmv) {
+    if (!tmv) return 0;
+    int year = tmv->tm_year + 1900;
+    int month = tmv->tm_mon + 1;
+    if (year < 1970 || year > 9999 || month < 1 || month > 12 ||
+        tmv->tm_mday < 1 || tmv->tm_mday > 31) return 0;
+    return year * 10000 + month * 100 + tmv->tm_mday;
+}
+
 static int has_mp3_ext(const char *name) {
     if (!name) return 0;
     const char *dot = strrchr(name, '.');
@@ -777,7 +824,7 @@ static void init_alarm_defaults(void) {
         g_state.alarms[i].weekdays = 0x7F;
         g_state.alarms[i].start_volume = 20;
         g_state.alarms[i].end_volume = 80;
-        g_state.alarms[i].fired_yday = -1;
+        g_state.alarms[i].last_fired_date = 0;
         g_state.alarms[i].music_file[0] = '\0';
     }
 }
@@ -813,6 +860,7 @@ static void reset_persistent_state_locked(void) {
     g_state.bedtime_music_enabled = 1;
     g_state.show_song_metadata = 1;
     g_state.last_successful_alarm = 0;
+    g_state.alarm_replay_guard_migrated = 1;
     safe_str(g_state.clock_name, sizeof(g_state.clock_name), DEFAULT_CLOCK_NAME);
     g_state.oled_font = SYSTEM_DEFAULT_FONT_ID;
     g_state.oled_font_file[0] = '\0';
@@ -848,7 +896,7 @@ static void reset_persistent_state_locked(void) {
         g_state.alarms[i].weekdays = 0x7F;
         g_state.alarms[i].start_volume = 20;
         g_state.alarms[i].end_volume = 80;
-        g_state.alarms[i].fired_yday = -1;
+        g_state.alarms[i].last_fired_date = 0;
         g_state.alarms[i].music_file[0] = '\0';
     }
 }
@@ -870,6 +918,7 @@ static void reset_persistent_state_locked(void) {
     X("oled_font_size", g_state.oled_font_size, "%d") \
     X("clock_24h_mode", g_state.clock_24h_mode, "%d") \
     X("oled_color", g_state.oled_color, "%d") \
+    X("alarm_replay_guard_migrated", g_state.alarm_replay_guard_migrated, "%d") \
     X("led_enabled", g_state.led_settings.enabled, "%d") \
     X("led_max_brightness", g_state.led_settings.max_brightness, "%d") \
     X("led_red_gain", g_state.led_settings.red_gain, "%d") \
@@ -896,6 +945,7 @@ static void reset_persistent_state_locked(void) {
         X(i, "weekdays", g_state.alarms[i].weekdays, "%d", atoi(val) & 0x7F) \
         X(i, "start_volume", g_state.alarms[i].start_volume, "%d", atoi(val)) \
         X(i, "end_volume", g_state.alarms[i].end_volume, "%d", atoi(val)) \
+        X(i, "last_fired_date", g_state.alarms[i].last_fired_date, "%d", atoi(val)) \
     }
 
 #define CONFIG_ALARM_STRING_FIELDS(X) \
@@ -1151,6 +1201,7 @@ static void load_config(void) {
     g_state.bedtime_dim_percent = clamp_int(g_state.bedtime_dim_percent, 0, 100);
     g_state.bedtime_music_enabled = g_state.bedtime_music_enabled ? 1 : 0;
     if (g_state.last_successful_alarm < 0) g_state.last_successful_alarm = 0;
+    g_state.alarm_replay_guard_migrated = g_state.alarm_replay_guard_migrated ? 1 : 0;
     g_state.clock_24h_mode = g_state.clock_24h_mode ? 1 : 0;
     g_state.oled_color = clamp_int(g_state.oled_color, MP_OLED_COLOR_YELLOW, MP_OLED_COLOR_WHITE);
     for (int i = 0; i < MP_LED_SCENE_COUNT; i++)
@@ -1166,7 +1217,8 @@ static void load_config(void) {
         if (a->weekdays == 0) a->weekdays = 0x7F;
         a->start_volume = clamp_int(a->start_volume, 0, 100);
         a->end_volume = clamp_int(a->end_volume, 0, 100);
-        a->fired_yday = -1;
+        if (a->last_fired_date < 19700101 || a->last_fired_date > 99991231)
+            a->last_fired_date = 0;
         if (a->music_file[0] && (!safe_asset_filename(a->music_file) || !has_mp3_ext(a->music_file))) {
             a->music_file[0] = '\0';
         }
@@ -1210,6 +1262,32 @@ static void load_config(void) {
     if (g_state.oled_font < 0 || g_state.oled_font > SYSTEM_DEFAULT_FONT_ID)
         g_state.oled_font = SYSTEM_DEFAULT_FONT_ID;
     if (g_state.oled_font_size < 18 || g_state.oled_font_size > 54) g_state.oled_font_size = 48;
+}
+
+static int migrate_alarm_last_fired_dates(void) {
+    if (g_state.alarm_replay_guard_migrated) return 0;
+
+    g_state.alarm_replay_guard_migrated = 1;
+    if (g_state.last_successful_alarm <= 0) return 1;
+
+    time_t last_alarm = (time_t)g_state.last_successful_alarm;
+    struct tm alarm_tm;
+    if (!localtime_r(&last_alarm, &alarm_tm)) return 1;
+
+    int date_key = local_date_key(&alarm_tm);
+    if (date_key == 0) return 1;
+
+    pthread_mutex_lock(&g_state.lock);
+    for (int i = 0; i < MAX_ALARMS; i++) {
+        struct alarm_slot *a = &g_state.alarms[i];
+        int weekday_ok = (a->weekdays & (1 << alarm_tm.tm_wday)) != 0;
+        if (a->last_fired_date == 0 && weekday_ok &&
+            a->hour == alarm_tm.tm_hour && a->min == alarm_tm.tm_min) {
+            a->last_fired_date = date_key;
+        }
+    }
+    pthread_mutex_unlock(&g_state.lock);
+    return 1;
 }
 
 /* ---------------- OLED low level ---------------- */
@@ -1704,6 +1782,17 @@ static int oled_flush_region_bytes(int byte_start, int byte_end, int row_start, 
                    (size_t)width_bytes);
         }
         pthread_mutex_unlock(&g_oled.preview_lock);
+
+        /* Track the raw framebuffer bytes that are now represented on the
+           panel. This also keeps direct partial updates, such as the music
+           marquee footer, synchronized with the dirty-region comparator. */
+        if (g_oled.prev_valid) {
+            for (int y = 0; y < height; y++) {
+                memcpy(g_oled.prev_fb + ((size_t)(row_start + y) * OLED_ROW_BYTES) + byte_start,
+                       g_oled.fb + ((size_t)(row_start + y) * OLED_ROW_BYTES) + byte_start,
+                       (size_t)width_bytes);
+            }
+        }
     }
 
     return rc;
@@ -1722,29 +1811,60 @@ static int oled_flush(void) {
     if (g_oled.spi_fd < 0) return -1;
     if (!g_oled.prev_valid) return oled_flush_full();
 
-    int min_row = OLED_H;
-    int max_row = -1;
-    int min_byte = OLED_ROW_BYTES;
-    int max_byte = -1;
+    int row_min[OLED_H];
+    int row_max[OLED_H];
 
     for (int y = 0; y < OLED_H; y++) {
+        row_min[y] = OLED_ROW_BYTES;
+        row_max[y] = -1;
+
         const uint8_t *cur = g_oled.fb + ((size_t)y * OLED_ROW_BYTES);
         const uint8_t *old = g_oled.prev_fb + ((size_t)y * OLED_ROW_BYTES);
         for (int bx = 0; bx < OLED_ROW_BYTES; bx++) {
-            if (cur[bx] != old[bx]) {
-                if (y < min_row) min_row = y;
-                if (y > max_row) max_row = y;
-                if (bx < min_byte) min_byte = bx;
-                if (bx > max_byte) max_byte = bx;
-            }
+            if (cur[bx] == old[bx]) continue;
+            if (bx < row_min[y]) row_min[y] = bx;
+            if (bx > row_max[y]) row_max[y] = bx;
         }
     }
 
-    if (max_row < min_row || max_byte < min_byte) return 0;
+    /* Flush each contiguous dirty row band independently. A single bounding
+       rectangle made the blinking colon and seconds line span nearly the full
+       panel, rewriting unchanged image RAM every second. Separate bands keep
+       static artwork untouched while still allowing full redraws when needed. */
+    int y = 0;
+    while (y < OLED_H) {
+        while (y < OLED_H && row_max[y] < row_min[y]) y++;
+        if (y >= OLED_H) break;
 
-    int rc = oled_flush_region_bytes(min_byte, max_byte, min_row, max_row);
-    if (rc == 0) memcpy(g_oled.prev_fb, g_oled.fb, sizeof(g_oled.fb));
-    return rc;
+        int band_start = y;
+        int band_end = y;
+        int band_min = row_min[y];
+        int band_max = row_max[y];
+
+        while (band_end + 1 < OLED_H &&
+               row_max[band_end + 1] >= row_min[band_end + 1]) {
+            int next_min = row_min[band_end + 1];
+            int next_max = row_max[band_end + 1];
+
+            /* Merge vertically only when the byte ranges overlap or touch.
+               This prevents an unrelated seconds-line change from widening a
+               colon update into a rectangle that crosses static artwork. */
+            if (next_min > band_max + 1 || next_max + 1 < band_min) break;
+
+            band_end++;
+            if (next_min < band_min) band_min = next_min;
+            if (next_max > band_max) band_max = next_max;
+        }
+
+        if (oled_flush_region_bytes(band_min, band_max,
+                                    band_start, band_end) != 0)
+            return -1;
+
+        y = band_end + 1;
+    }
+
+    memcpy(g_oled.prev_fb, g_oled.fb, sizeof(g_oled.fb));
+    return 0;
 }
 
 static int oled_init(void) {
@@ -2210,7 +2330,7 @@ static void draw_song_metadata_line(const char *text, uint64_t started_ms,
 }
 
 static void draw_version_corner(void) {
-    char ver[24];
+    char ver[48];
     snprintf(ver, sizeof(ver), "v%s", APP_VERSION);
     int w = text5x7_width(ver, 1);
     draw_text5x7(OLED_W - w - 2, OLED_H - 8, 1, ver, 8);
@@ -2221,12 +2341,10 @@ static void format_footer_alarm_label(const struct alarm_slot alarms[MAX_ALARMS]
                                       time_t now, int clock_24h_mode,
                                       char *out, size_t out_len) {
     if (!out || out_len == 0) return;
+    out[0] = '\0';
 
     time_t next = next_alarm_time(alarms, now, NULL);
-    if (next <= 0) {
-        safe_str(out, out_len, "ALARM OFF");
-        return;
-    }
+    if (next <= 0) return;
 
     struct tm tmv;
     localtime_r(&next, &tmv);
@@ -2238,15 +2356,12 @@ static void format_footer_alarm_label(const struct alarm_slot alarms[MAX_ALARMS]
 
 static int draw_status_labels(const char *alarm_label, int alarm_active) {
     const int y = CLOCK_FOOTER_TEXT_Y;
-    const char *label = alarm_label && *alarm_label ? alarm_label : "ALARM OFF";
+    if (!alarm_label || !*alarm_label) return CLOCK_STATUS_TEXT_X;
+
+    const char *label = alarm_label;
     int width = text5x7_width(label, 1);
     draw_text5x7(CLOCK_STATUS_TEXT_X, y, 1, label, alarm_active ? 15 : 11);
-
-    int separator_x = CLOCK_STATUS_TEXT_X + width + CLOCK_STATUS_SEPARATOR_LEFT_GAP;
-    for (int line_y = CLOCK_SECONDS_LINE_Y; line_y < OLED_H; line_y++)
-        oled_set_px(separator_x, line_y, CLOCK_STATUS_SEPARATOR_LEVEL);
-
-    return separator_x + CLOCK_STATUS_SEPARATOR_RIGHT_GAP;
+    return CLOCK_STATUS_TEXT_X + width + CLOCK_STATUS_CONTENT_GAP;
 }
 
 static void draw_startup_screen(void) {
@@ -2621,9 +2736,8 @@ static void draw_clock_footer_contents(const struct tm *tmv,
     if (tmv) draw_seconds_position_line(tmv->tm_sec);
 
     int content_min_x = CLOCK_STATUS_TEXT_X;
-    if (!story_playing) {
-        safe_str(g_footer_alarm_label, sizeof(g_footer_alarm_label),
-                 alarm_label && *alarm_label ? alarm_label : "ALARM OFF");
+    if (!story_playing && !audio_playing) {
+        safe_str(g_footer_alarm_label, sizeof(g_footer_alarm_label), alarm_label);
         content_min_x = draw_status_labels(g_footer_alarm_label, alarm_active);
     }
     g_footer_content_min_x = content_min_x;
@@ -2657,7 +2771,7 @@ static int song_metadata_marquee_active(void) {
     return available > 0 && text5x7_ink_width(audio_display) > available;
 }
 
-static void refresh_clock_footer(void) {
+static void redraw_clock_footer(void) {
     time_t now = time(NULL);
     struct tm tmv;
     localtime_r(&now, &tmv);
@@ -2684,8 +2798,6 @@ static void refresh_clock_footer(void) {
     draw_clock_footer_contents(&tmv, g_footer_alarm_label, alarm_active,
                                audio_playing, show_song_metadata,
                                story_playing, audio_display, scroll_started_ms);
-    (void)oled_flush_region_bytes(0, OLED_ROW_BYTES - 1,
-                                  CLOCK_SECONDS_LINE_Y, OLED_H - 1);
 }
 
 static int image_raw_pixel(const uint8_t *raw, int x, int y) {
@@ -2699,27 +2811,12 @@ static int load_image_raw_uncached_by_file(const char *file, int bedtime, uint8_
     if (make_image_path_by_file(file, bedtime, path, sizeof(path)) != 0) return -1;
 
     struct stat st;
-    if (stat(path, &st) != 0 || !MP_IMAGE_RAW_SIZE_VALID(st.st_size)) return -1;
+    if (stat(path, &st) != 0 || st.st_size != MP_IMAGE_RAW_BYTES) return -1;
     FILE *f = fopen(path, "rb");
     if (!f) return -1;
 
-    int rc = -1;
-    if (st.st_size == MP_IMAGE_RAW_BYTES) {
-        rc = fread(raw, 1, MP_IMAGE_RAW_BYTES, f) == MP_IMAGE_RAW_BYTES ? 0 : -1;
-    } else {
-        uint8_t packed[MP_IMAGE_LEGACY_RAW_BYTES];
-        if (fread(packed, 1, sizeof(packed), f) == sizeof(packed)) {
-            for (int y = 0; y < MP_IMAGE_HEIGHT; y++) {
-                for (int x = 0; x < MP_IMAGE_WIDTH; x++) {
-                    uint8_t byte = packed[(y * MP_IMAGE_WIDTH + x) / 2];
-                    uint8_t gray4 = (x & 1) ? (byte & 0x0F) : ((byte >> 4) & 0x0F);
-                    raw[y * MP_IMAGE_WIDTH + x] = (uint8_t)(gray4 * 17);
-                }
-            }
-            rc = 0;
-        }
-    }
-    fclose(f);
+    int rc = fread(raw, 1, MP_IMAGE_RAW_BYTES, f) == MP_IMAGE_RAW_BYTES ? 0 : -1;
+    if (fclose(f) != 0) rc = -1;
     return rc;
 }
 
@@ -2960,6 +3057,118 @@ static void draw_story_mode_screen(const char *message) {
     oled_flush_full();
 }
 
+static int draw_clock_time_layer(int hour, int minute, int clock_24h_mode,
+                                 int oled_font, const char *oled_font_file,
+                                 int clock_font_size, uint8_t colon_level) {
+    int h1 = hour / 10;
+    int h2 = hour % 10;
+    int m1 = minute / 10;
+    int m2 = minute % 10;
+    const int clock_right_pixel = CLOCK_CONTENT_RIGHT_PIXEL;
+
+    int used_ttf = 0;
+    const char *clock_ttf = oled_font_file && oled_font_file[0] ? oled_font_file
+        : (oled_font == SYSTEM_DEFAULT_FONT_ID ? LEGACY_SYSTEM_DEFAULT_FONT_KEY : "");
+    if (clock_ttf[0]) {
+        if (draw_clock_truetype_time_slotted_right_aligned(
+                clock_ttf, clock_font_size, hour, minute, clock_right_pixel,
+                clock_24h_mode, colon_level) == 0)
+            used_ttf = 1;
+    }
+
+    if (!used_ttf && (oled_font == 2 || oled_font == 3)) {
+        int bold = (oled_font == 3);
+        int sx = bold ? 6 : 5;
+        int sy = 6;
+        int digit_w = 5 * sx;
+        int gap = bold ? 7 : 6;
+        int colon_w = sx + (bold ? 1 : 0);
+        int visible_hour_digits = (clock_24h_mode || h1 > 0) ? 2 : 1;
+        int total_w = digit_w * (visible_hour_digits + 2) +
+                      gap * (visible_hour_digits + 2) + colon_w;
+        int x = (clock_right_pixel + 1) - total_w;
+        int y = 0;
+
+        if (visible_hour_digits == 2) {
+            draw_pixel_digit(x, y, sx, sy, h1, 15, bold);
+            x += digit_w + gap;
+        }
+        draw_pixel_digit(x, y, sx, sy, h2, 15, bold);
+        x += digit_w + gap;
+        draw_pixel_colon(x, y, sx, sy, colon_level, bold);
+        x += colon_w + gap;
+        draw_pixel_digit(x, y, sx, sy, m1, 15, bold);
+        x += digit_w + gap;
+        draw_pixel_digit(x, y, sx, sy, m2, 15, bold);
+    } else if (!used_ttf) {
+        int y = 0;
+        int w = 24;
+        int h = 43;
+        int t = (oled_font == 1) ? 3 : 4;
+        int visible_hour_digits = (clock_24h_mode || h1 > 0) ? 2 : 1;
+        int total_w = (visible_hour_digits == 2) ? 126 : 97;
+        int x = (clock_right_pixel + 1) - total_w;
+
+        if (visible_hour_digits == 2) {
+            draw_seg_digit(x, y, w, h, t, h1, 15);
+            x += 29;
+        }
+        draw_seg_digit(x, y, w, h, t, h2, 15);
+        x += 31;
+        draw_seg_colon(x, y, (oled_font == 1) ? 4 : 5, colon_level);
+        x += 12;
+        draw_seg_digit(x, y, w, h, t, m1, 15);
+        x += 29;
+        draw_seg_digit(x, y, w, h, t, m2, 15);
+    }
+
+    int clock_left_pixel = clock_right_pixel;
+    struct oled_visible_bounds clock_bounds;
+    if (oled_find_visible_bounds(0, 0, OLED_W - 1,
+                                 CLOCK_SECONDS_LINE_Y - 1,
+                                 &clock_bounds) == 0)
+        clock_left_pixel = clock_bounds.left;
+    return clock_left_pixel;
+}
+
+static void build_clock_tick_cache(int hour, int minute, int clock_24h_mode,
+                                   int oled_font, const char *oled_font_file,
+                                   int clock_font_size) {
+    uint8_t *previous_target = g_oled_render_fb;
+
+    memset(g_clock_tick_cache.colon_off_fb, 0,
+           sizeof(g_clock_tick_cache.colon_off_fb));
+    g_oled_render_fb = g_clock_tick_cache.colon_off_fb;
+    (void)draw_clock_time_layer(hour, minute, clock_24h_mode, oled_font,
+                                oled_font_file, clock_font_size, 0);
+
+    memset(g_clock_tick_cache.colon_on_fb, 0,
+           sizeof(g_clock_tick_cache.colon_on_fb));
+    g_oled_render_fb = g_clock_tick_cache.colon_on_fb;
+    (void)draw_clock_time_layer(hour, minute, clock_24h_mode, oled_font,
+                                oled_font_file, clock_font_size, 15);
+
+    g_oled_render_fb = previous_target;
+    g_clock_tick_cache.valid = 1;
+}
+
+static int update_clock_second_tick(int second, int colon_phase) {
+    if (!g_clock_tick_cache.valid) return -1;
+
+    const uint8_t *source = colon_phase
+        ? g_clock_tick_cache.colon_on_fb
+        : g_clock_tick_cache.colon_off_fb;
+
+    for (size_t i = 0; i < OLED_FB_BYTES; i++) {
+        if (g_clock_tick_cache.colon_off_fb[i] !=
+            g_clock_tick_cache.colon_on_fb[i])
+            g_oled.fb[i] = source[i];
+    }
+
+    draw_seconds_position_line(second);
+    return 0;
+}
+
 static void draw_clock_screen(void) {
     time_t now = time(NULL);
     struct tm tmv;
@@ -2969,6 +3178,8 @@ static void draw_clock_screen(void) {
     int minute = tmv.tm_min;
     int clock_24h_mode = 0;
     int hour;
+
+    g_clock_tick_cache.valid = 0;
 
     pthread_mutex_lock(&g_state.lock);
     struct alarm_slot alarms[MAX_ALARMS];
@@ -3012,86 +3223,27 @@ static void draw_clock_screen(void) {
         hour = raw_hour;
     }
 
-    int h1 = hour / 10;
-    int h2 = hour % 10;
-    int m1 = minute / 10;
-    int m2 = minute % 10;
-
     oled_clear_fb(0);
     uint8_t colon_level = clock_colon_blink_level();
 
     int bedtime = is_bedtime_now();
-    const int clock_right_pixel = CLOCK_CONTENT_RIGHT_PIXEL;
     char random_image_file[IMAGE_FILE_MAX];
     int image_ready = sticky_image_file(bedtime ? 1 : 0,
                                         random_image_file,
                                         sizeof(random_image_file)) == 0;
 
-    int used_ttf = 0;
-    const char *clock_ttf = oled_font_file[0] ? oled_font_file
-        : (oled_font == SYSTEM_DEFAULT_FONT_ID ? LEGACY_SYSTEM_DEFAULT_FONT_KEY : "");
-    if (clock_ttf[0]) {
-        if (draw_clock_truetype_time_slotted_right_aligned(clock_ttf, clock_font_size, hour, minute, clock_right_pixel, clock_24h_mode, colon_level) == 0) used_ttf = 1;
-    }
+    int clock_left_pixel = draw_clock_time_layer(
+        hour, minute, clock_24h_mode, oled_font, oled_font_file,
+        clock_font_size, colon_level);
 
-    if (!used_ttf && (oled_font == 2 || oled_font == 3)) {
-        int bold = (oled_font == 3);
-        int sx = bold ? 6 : 5;
-        int sy = 6;
-        int digit_w = 5 * sx;
-        int gap = bold ? 7 : 6;
-        int colon_w = sx + (bold ? 1 : 0);
-        int visible_hour_digits = (clock_24h_mode || h1 > 0) ? 2 : 1;
-        int total_w = digit_w * (visible_hour_digits + 2) + gap * (visible_hour_digits + 2) + colon_w;
-        int x = (clock_right_pixel + 1) - total_w;
-        int y = 0;
-
-        if (visible_hour_digits == 2) {
-            draw_pixel_digit(x, y, sx, sy, h1, 15, bold);
-            x += digit_w + gap;
-        }
-        draw_pixel_digit(x, y, sx, sy, h2, 15, bold);
-        x += digit_w + gap;
-        draw_pixel_colon(x, y, sx, sy, colon_level, bold);
-        x += colon_w + gap;
-        draw_pixel_digit(x, y, sx, sy, m1, 15, bold);
-        x += digit_w + gap;
-        draw_pixel_digit(x, y, sx, sy, m2, 15, bold);
-    } else if (!used_ttf) {
-        int y = 0;
-        int w = 24;
-        int h = 43;
-        int t = (oled_font == 1) ? 3 : 4;
-        int visible_hour_digits = (clock_24h_mode || h1 > 0) ? 2 : 1;
-        int total_w = (visible_hour_digits == 2) ? 126 : 97;
-        int x = (clock_right_pixel + 1) - total_w;
-
-        if (visible_hour_digits == 2) {
-            draw_seg_digit(x, y, w, h, t, h1, 15);
-            x += 29;
-        }
-        draw_seg_digit(x, y, w, h, t, h2, 15);
-        x += 31;
-        draw_seg_colon(x, y, (oled_font == 1) ? 4 : 5, colon_level);
-        x += 12;
-        draw_seg_digit(x, y, w, h, t, m1, 15);
-        x += 29;
-        draw_seg_digit(x, y, w, h, t, m2, 15);
-    }
-
-    int clock_left_pixel = clock_right_pixel;
-    struct oled_visible_bounds clock_bounds;
-    if (oled_find_visible_bounds(0, 0, OLED_W - 1,
-                                 CLOCK_SECONDS_LINE_Y - 1,
-                                 &clock_bounds) == 0) {
-        clock_left_pixel = clock_bounds.left;
-    }
+    build_clock_tick_cache(hour, minute, clock_24h_mode, oled_font,
+                           oled_font_file, clock_font_size);
 
     /* The normal clock assumes the full HH:MM footprint for spacing. The image
-       uses a 64x48 maximum window with two blank pixels from the screen edge,
+       uses a 96x48 maximum window with two blank pixels from the screen edge,
        the seconds line, and the first visible clock pixel. Very wide fonts may
-       reduce the image width, but never the safety gap. Stored assets remain
-       64x64 for backward compatibility and are centre-cropped at render time. */
+       reduce the image width, but never the safety gap. All clock artwork uses
+       one canonical 128x64 RAW8 source. */
     if (image_ready) {
         int image_right_limit = clock_left_pixel - CLOCK_IMAGE_FONT_GAP - 1;
         int image_width = image_right_limit - CLOCK_IMAGE_X + 1;
@@ -3107,13 +3259,10 @@ static void draw_clock_screen(void) {
                                audio_playing, show_song_metadata,
                                story_playing, audio_display, audio_scroll_started_ms);
 
-    /*
-       The clock screen contains a safe 64x48 maximum image window beside the
-       right-aligned time, a blinking colon, and a single-baseline footer. On SSD1322 modules,
-       small partial updates around packed 4-bit graphics can occasionally leave
-       edge noise, so a full flush is the cleaner and safer choice.
-    */
-oled_flush_full();
+    /* Full clock composition occurs only for minute, state, font, screen, or
+       image changes. Once-per-second updates use the cached colon layer and
+       seconds row without clearing or redrawing the artwork. */
+    (void)oled_flush();
 }
 
 
@@ -3320,38 +3469,40 @@ static int message_fits_display(const char *message, char *reason, size_t reason
     int use_ttf = 0;
     message_layout_params(font_file, sizeof(font_file), &px_size, &scale, &use_ttf);
 
-    char work[192];
-    safe_str(work, sizeof(work), message);
-
-    int count = 0;
-    char line[MESSAGE_LINE_CHARS] = "";
-
+    char word_check[192];
+    safe_str(word_check, sizeof(word_check), message);
     char *saveptr = NULL;
-    for (char *tok = strtok_r(work, " ", &saveptr); tok; tok = strtok_r(NULL, " ", &saveptr)) {
+    for (char *tok = strtok_r(word_check, " ", &saveptr); tok; tok = strtok_r(NULL, " ", &saveptr)) {
         if (message_line_width(use_ttf ? font_file : "", px_size, tok, scale) > MESSAGE_TEXT_W) {
-            if (reason && reason_len > 0) snprintf(reason, reason_len, "A word is too long to fit on the OLED.");
+            if (reason && reason_len > 0) snprintf(reason, reason_len, "A word is too long to fit in the message area.");
             return 0;
-        }
-
-        char test[MESSAGE_LINE_CHARS];
-        if (line[0]) snprintf(test, sizeof(test), "%s %s", line, tok);
-        else snprintf(test, sizeof(test), "%s", tok);
-
-        if (message_line_width(use_ttf ? font_file : "", px_size, test, scale) <= MESSAGE_TEXT_W || !line[0]) {
-            safe_str(line, sizeof(line), test);
-        } else {
-            count++;
-            if (count >= MESSAGE_MAX_LINES) {
-                if (reason && reason_len > 0) snprintf(reason, reason_len, "Message needs more than %d OLED lines.", MESSAGE_MAX_LINES);
-                return 0;
-            }
-            safe_str(line, sizeof(line), tok);
         }
     }
 
-    if (line[0]) count++;
-    if (count > MESSAGE_MAX_LINES) {
+    char lines[MESSAGE_MAX_LINES + 1][MESSAGE_LINE_CHARS];
+    memset(lines, 0, sizeof(lines));
+    int n = wrap_message_lines(use_ttf ? font_file : "", px_size, message,
+                               MESSAGE_TEXT_W, lines, MESSAGE_MAX_LINES + 1, scale);
+    if (n > MESSAGE_MAX_LINES) {
         if (reason && reason_len > 0) snprintf(reason, reason_len, "Message needs more than %d OLED lines.", MESSAGE_MAX_LINES);
+        return 0;
+    }
+
+    const int line_gap = use_ttf ? 1 : 2;
+    int total_h = line_gap * (n > 0 ? n - 1 : 0);
+    for (int i = 0; i < n; i++) {
+        struct ttf_line_metrics metrics;
+        memset(&metrics, 0, sizeof(metrics));
+        if (use_ttf && with_ttf_line_metrics(font_file, px_size, lines[i], &metrics) == 0) {
+            if (metrics.ascent <= 0) metrics.ascent = px_size;
+        } else {
+            metrics.ascent = 7 * scale;
+            metrics.descent = 0;
+        }
+        total_h += metrics.ascent + metrics.descent;
+    }
+    if (total_h > MESSAGE_TEXT_H) {
+        if (reason && reason_len > 0) snprintf(reason, reason_len, "Message is too tall for the compact text area.");
         return 0;
     }
 
@@ -3377,20 +3528,29 @@ static int render_message_screen_file(const char *image_file, int image_bedtime,
 
     if (!message[0]) {
         if (!image_file[0] ||
-            draw_image_thumb_by_file(image_file, image_bedtime ? 1 : 0, 0, 0, 64) != 0) {
-            draw_text5x7(8, 27, 1, "NO IMAGE", 8);
+            draw_image_region_by_file(image_file, image_bedtime ? 1 : 0,
+                                      MESSAGE_IMAGE_X, MESSAGE_IMAGE_Y,
+                                      MESSAGE_IMAGE_WIDTH, MESSAGE_IMAGE_HEIGHT) != 0) {
+            draw_text5x7(MESSAGE_IMAGE_X + 4, 28, 1, "IMG?", 4);
         }
         if (flush_to_oled) oled_flush_full();
         return 0;
     }
 
-    /* Full 64x64 image at left; text uses x=70..251, leaving a 6 px gap and 4 px right margin. */
-    if (!image_file[0] || draw_image_thumb_by_file(image_file, image_bedtime ? 1 : 0, 0, 0, 64) != 0) {
-        draw_text5x7(8, 27, 1, "NO IMAGE", 8);
+    /* Preserve the normal 96x48 clock artwork without resampling it into a
+       smaller message thumbnail. Message text uses its own compact viewport
+       and font range beside the image. */
+    if (!image_file[0] ||
+        draw_image_region_by_file(image_file, image_bedtime ? 1 : 0,
+                                  MESSAGE_IMAGE_X, MESSAGE_IMAGE_Y,
+                                  MESSAGE_IMAGE_WIDTH, MESSAGE_IMAGE_HEIGHT) != 0) {
+        draw_text5x7(MESSAGE_IMAGE_X + 4, 28, 1, "IMG?", 4);
     }
 
     const int text_x = MESSAGE_TEXT_X;
+    const int text_y = MESSAGE_TEXT_Y;
     const int text_w = MESSAGE_TEXT_W;
+    const int text_h = MESSAGE_TEXT_H;
     const int max_lines = MESSAGE_MAX_LINES;
     char lines[MESSAGE_MAX_LINES][MESSAGE_LINE_CHARS];
     memset(lines, 0, sizeof(lines));
@@ -3409,7 +3569,7 @@ static int render_message_screen_file(const char *image_file, int image_bedtime,
 
     struct ttf_line_metrics layout[MESSAGE_MAX_LINES];
     memset(layout, 0, sizeof(layout));
-    const int line_gap = use_ttf ? 2 : 3;
+    const int line_gap = use_ttf ? 1 : 2;
     int total_h = line_gap * (n - 1);
 
     for (int i = 0; i < n; i++) {
@@ -3424,8 +3584,8 @@ static int render_message_screen_file(const char *image_file, int image_bedtime,
         total_h += layout[i].ascent + layout[i].descent;
     }
 
-    int line_y = (OLED_H - total_h) / 2;
-    if (line_y < 0) line_y = 0;
+    int line_y = text_y + (text_h - total_h) / 2;
+    if (line_y < text_y) line_y = text_y;
 
     for (int i = 0; i < n; i++) {
         int line_x = text_x + (text_w - layout[i].width) / 2;
@@ -3672,6 +3832,58 @@ static int choose_playable_story(const char *requested, char *file, size_t file_
     return choose_playable_library(STORY_DIR, requested, file, file_len, path, path_len);
 }
 
+static int open_audio_pcm(snd_pcm_t **pcm, char *device_name, size_t device_name_len) {
+    if (!pcm || !device_name || device_name_len == 0) return -EINVAL;
+    *pcm = NULL;
+    device_name[0] = '\0';
+
+    const char *configured = getenv("MK_PICLOCK_ALSA_DEVICE");
+    if (configured && configured[0]) {
+        int rc = snd_pcm_open(pcm, configured, SND_PCM_STREAM_PLAYBACK, 0);
+        if (rc >= 0) {
+            safe_str(device_name, device_name_len, configured);
+            return 0;
+        }
+        app_log("audio", "Configured ALSA device %s failed: %s; searching for %s",
+                configured, snd_strerror(rc), MP_ALSA_CARD_MATCH);
+    }
+
+    int card = -1;
+    while (snd_card_next(&card) >= 0 && card >= 0) {
+        char control_name[32];
+        snprintf(control_name, sizeof(control_name), "hw:%d", card);
+        snd_ctl_t *control = NULL;
+        if (snd_ctl_open(&control, control_name, 0) < 0) continue;
+
+        snd_ctl_card_info_t *card_info;
+        snd_ctl_card_info_alloca(&card_info);
+        int matched = 0;
+        if (snd_ctl_card_info(control, card_info) >= 0) {
+            const char *id = snd_ctl_card_info_get_id(card_info);
+            const char *name = snd_ctl_card_info_get_name(card_info);
+            const char *longname = snd_ctl_card_info_get_longname(card_info);
+            matched = (id && strcasestr(id, MP_ALSA_CARD_MATCH)) ||
+                      (name && strcasestr(name, MP_ALSA_CARD_MATCH)) ||
+                      (longname && strcasestr(longname, MP_ALSA_CARD_MATCH));
+        }
+        snd_ctl_close(control);
+
+        if (matched) {
+            char candidate[32];
+            snprintf(candidate, sizeof(candidate), "plughw:%d,0", card);
+            int rc = snd_pcm_open(pcm, candidate, SND_PCM_STREAM_PLAYBACK, 0);
+            if (rc >= 0) {
+                safe_str(device_name, device_name_len, candidate);
+                return 0;
+            }
+        }
+    }
+
+    int rc = snd_pcm_open(pcm, "default", SND_PCM_STREAM_PLAYBACK, 0);
+    if (rc >= 0) safe_str(device_name, device_name_len, "default");
+    return rc;
+}
+
 static void *audio_thread_main(void *arg) {
     struct audio_play_request *req = (struct audio_play_request *)arg;
     mpg123_handle *mh = NULL;
@@ -3688,7 +3900,12 @@ static void *audio_thread_main(void *arg) {
 
     mh = mpg123_new(NULL, &err);
     if (!mh) goto done;
-    mpg123_param(mh, MPG123_ADD_FLAGS, MPG123_QUIET, 0.0);
+    long decoder_flags = MPG123_QUIET;
+#if MP_AUDIO_FORCE_STEREO
+    /* The H2+/H3 I2S path requires a standard two-slot frame. */
+    decoder_flags |= MPG123_FORCE_STEREO;
+#endif
+    mpg123_param(mh, MPG123_ADD_FLAGS, decoder_flags, 0.0);
     if (mpg123_open(mh, req->path) != MPG123_OK) goto done;
     if (mpg123_getformat(mh, &rate, &channels, &enc) != MPG123_OK) goto done;
     if (channels < 1 || channels > 2 || rate <= 0) goto done;
@@ -3709,7 +3926,13 @@ static void *audio_thread_main(void *arg) {
         alarm_volume_state_set(1, req->start_volume);
     }
 
-    if (snd_pcm_open(&pcm, "default", SND_PCM_STREAM_PLAYBACK, 0) < 0) goto done;
+    char pcm_device[64];
+    int pcm_rc = open_audio_pcm(&pcm, pcm_device, sizeof(pcm_device));
+    if (pcm_rc < 0) {
+        app_log("audio", "Unable to open an ALSA playback device: %s", snd_strerror(pcm_rc));
+        goto done;
+    }
+    app_log("audio", "Using ALSA playback device %s", pcm_device);
     if (snd_pcm_set_params(pcm,
                            SND_PCM_FORMAT_S16_LE,
                            SND_PCM_ACCESS_RW_INTERLEAVED,
@@ -4189,7 +4412,10 @@ static int diagnostic_screen_active(void) {
 static int open_diagnostic_screen(void) {
     int opened = 0;
     pthread_mutex_lock(&g_state.lock);
-    if (!g_state.alarm_active && !g_state.audio_playing && !g_state.story_playing) {
+    /* Diagnostics are a display overlay and do not need to interrupt music or
+       Story Mode. Only an active alarm blocks the screen because the first
+       responsibility of the touch sensor is to dismiss that alarm. */
+    if (!g_state.alarm_active) {
         g_state.diagnostic_return_mode = g_state.display_mode;
         if (g_state.diagnostic_return_mode < 0 || g_state.diagnostic_return_mode > 2)
             g_state.diagnostic_return_mode = 0;
@@ -4334,6 +4560,7 @@ static void *touch_thread_main(void *arg) {
     int action_consumed = 0;
     int diagnostic_opened_this_press = 0;
     int diagnostic_exit_press = 0;
+    int story_locked_hold = 0;
     int story_press_count = 0;
     uint64_t story_window_started_ms = 0;
     uint64_t now_ms = monotonic_millis();
@@ -4359,14 +4586,23 @@ static void *touch_thread_main(void *arg) {
                 update_led_scene();
             }
 
-            /* Consume every press and release until the Story Mode intro and
-               title have finished. A held sensor is also ignored on release. */
-            action_consumed = 1;
+            /* Ignore ordinary touch actions during the Story Mode intro and
+               title, but retain a continuous hold so the eight-second network
+               diagnostics gesture can complete without requiring a release and
+               second press after the title disappears. */
+            if (stable) {
+                if (pressed_ms == 0) pressed_ms = now_ms;
+                story_locked_hold = 1;
+                action_consumed = 0;
+            } else {
+                pressed_ms = 0;
+                story_locked_hold = 0;
+                action_consumed = 1;
+            }
             diagnostic_opened_this_press = 0;
             diagnostic_exit_press = 0;
             story_press_count = 0;
             story_window_started_ms = 0;
-            pressed_ms = 0;
             continue;
         }
 
@@ -4377,6 +4613,7 @@ static void *touch_thread_main(void *arg) {
             if (stable) {
                 pressed_ms = now_ms;
                 action_consumed = 0;
+                story_locked_hold = 0;
                 diagnostic_opened_this_press = 0;
                 diagnostic_exit_press = diagnostic_screen_active();
                 if (audio_is_alarm_session()) {
@@ -4391,7 +4628,7 @@ static void *touch_thread_main(void *arg) {
                     action_consumed = 1;
                     story_press_count = 0;
                     story_window_started_ms = 0;
-                } else if (diagnostic_opened_this_press || action_consumed) {
+                } else if (diagnostic_opened_this_press || action_consumed || story_locked_hold) {
                     story_press_count = 0;
                     story_window_started_ms = 0;
                 } else if (held_ms >= TOUCH_LONG_PRESS_MS) {
@@ -4435,6 +4672,7 @@ static void *touch_thread_main(void *arg) {
                 }
                 pressed_ms = 0;
                 action_consumed = 0;
+                story_locked_hold = 0;
                 diagnostic_opened_this_press = 0;
                 diagnostic_exit_press = 0;
             }
@@ -4446,6 +4684,7 @@ static void *touch_thread_main(void *arg) {
             story_window_started_ms = 0;
             if (open_diagnostic_screen()) {
                 action_consumed = 1;
+                story_locked_hold = 0;
                 diagnostic_opened_this_press = 1;
             }
         }
@@ -5088,7 +5327,7 @@ static int ipc_config_alarm(int client, const struct mp_ipc_alarm_config *reques
         .weekdays = request->weekdays ? request->weekdays : 0x7f,
         .start_volume = clamp_int(request->start_volume, 0, 100),
         .end_volume = clamp_int(request->end_volume, 0, 100),
-        .fired_yday = -1,
+        .last_fired_date = 0,
         .music_file = ""
     };
     if (safe_asset_filename(request->music_file) && has_mp3_ext(request->music_file)) {
@@ -5097,7 +5336,15 @@ static int ipc_config_alarm(int client, const struct mp_ipc_alarm_config *reques
         if (access(path, R_OK) == 0) mp_safe_str(alarm.music_file, sizeof(alarm.music_file), request->music_file);
     }
     pthread_mutex_lock(&g_state.lock);
+    const struct alarm_slot *previous = &g_state.alarms[id - 1];
+    if (previous->hour == alarm.hour && previous->min == alarm.min &&
+        previous->weekdays == alarm.weekdays) {
+        alarm.last_fired_date = previous->last_fired_date;
+    }
     g_state.alarms[id - 1] = alarm;
+    /* The alarm footer is derived from this schedule. Force an immediate
+       clock redraw instead of leaving stale ALARM text until the next minute. */
+    g_state.display_dirty = 1;
     pthread_mutex_unlock(&g_state.lock);
     save_config();
     app_log("alarm", "Saved alarm %d", id);
@@ -5798,18 +6045,23 @@ static void check_alarm(void) {
     time_t now = time(NULL);
     struct tm tmv;
     localtime_r(&now, &tmv);
+    int today = local_date_key(&tmv);
 
     struct alarm_slot fire_alarm;
     int fire = 0;
+    int fire_id = 0;
 
     pthread_mutex_lock(&g_state.lock);
     for (int i = 0; i < MAX_ALARMS; i++) {
         struct alarm_slot *a = &g_state.alarms[i];
         int weekday_ok = (a->weekdays & (1 << tmv.tm_wday)) != 0;
-        if (a->enabled && weekday_ok && tmv.tm_hour == a->hour && tmv.tm_min == a->min && a->fired_yday != tmv.tm_yday) {
-            a->fired_yday = tmv.tm_yday;
+        if (today != 0 && a->enabled && weekday_ok &&
+            tmv.tm_hour == a->hour && tmv.tm_min == a->min &&
+            a->last_fired_date != today) {
+            a->last_fired_date = today;
             fire_alarm = *a;
             fire = 1;
+            fire_id = i + 1;
             break;
         }
     }
@@ -5817,7 +6069,12 @@ static void check_alarm(void) {
     pthread_mutex_unlock(&g_state.lock);
 
     if (fire) {
-        app_log("alarm", "Alarm fired at %02d:%02d", fire_alarm.hour, fire_alarm.min);
+        /* Commit the occurrence before opening audio. A sudden power loss while
+           the alarm is playing must not make the same alarm eligible again when
+           the service restarts later that day. */
+        save_config();
+        app_log("alarm", "Alarm %d fired at %02d:%02d", fire_id,
+                fire_alarm.hour, fire_alarm.min);
         if (audio_play_music_file(fire_alarm.music_file, fire_alarm.start_volume,
                                   fire_alarm.end_volume, 1) != 0)
             app_log("alarm", "Alarm could not start because no playable audio was available");
@@ -5845,22 +6102,27 @@ int main(void) {
     ensure_dir(CONFIG_DIR);
     init_alarm_defaults();
     load_config();
-    if (apply_default_font_selection()) {
+    int alarm_history_migrated = migrate_alarm_last_fired_dates();
+    int default_font_applied = apply_default_font_selection();
+    if (default_font_applied || alarm_history_migrated) {
         save_config();
-        app_log("display", "Applied the default clock font selection");
+        if (default_font_applied)
+            app_log("display", "Applied the default clock font selection");
+        if (alarm_history_migrated)
+            app_log("alarm", "Migrated the last alarm occurrence into persistent replay protection");
     }
-    app_log("system", "mk-piclock %s starting", APP_VERSION);
+    app_log("system", "mk-piclock %s starting on %s", APP_VERSION, MP_PLATFORM_PROFILE);
 
     int touch_available = (touch_init() == 0);
-    if (touch_available) app_log("system", "TTP223B touch input initialized on GPIO %d", GPIO_TOUCH);
-    else app_log("system", "TTP223B touch input unavailable on GPIO %d", GPIO_TOUCH);
+    if (touch_available) app_log("system", "TTP223B touch input initialized on gpiochip0 line %d", GPIO_TOUCH);
+    else app_log("system", "TTP223B touch input unavailable on gpiochip0 line %d", GPIO_TOUCH);
 
     int led_available = (mp_led_init() == 0);
     if (led_available)
-        app_log("system", "Common-cathode RGB LED initialized on GPIO %d/%d/%d",
+        app_log("system", "Common-cathode RGB LED initialized on gpiochip0 lines %d/%d/%d",
                 MP_LED_GPIO_RED, MP_LED_GPIO_GREEN, MP_LED_GPIO_BLUE);
     else
-        app_log("system", "RGB LED unavailable on GPIO %d/%d/%d",
+        app_log("system", "RGB LED unavailable on gpiochip0 lines %d/%d/%d",
                 MP_LED_GPIO_RED, MP_LED_GPIO_GREEN, MP_LED_GPIO_BLUE);
     update_led_scene();
 
@@ -5971,16 +6233,39 @@ int main(void) {
                 int colon_phase = clock_colon_blink_phase();
                 int story_phase = story_display_phase();
                 marquee_active = song_metadata_marquee_active();
-                if (dirty || mode != last_mode || tmv.tm_min != last_min || tmv.tm_sec != last_sec ||
-                    colon_phase != last_colon_phase || story_phase != last_story_phase ||
-                    clock_image_refresh_due()) {
+                int full_clock_redraw = dirty || mode != last_mode ||
+                    tmv.tm_min != last_min || story_phase != last_story_phase ||
+                    clock_image_refresh_due();
+                int second_tick = story_phase == 0 &&
+                    (tmv.tm_sec != last_sec || colon_phase != last_colon_phase);
+
+                if (full_clock_redraw) {
                     last_min = tmv.tm_min;
                     last_sec = tmv.tm_sec;
                     last_colon_phase = colon_phase;
                     last_story_phase = story_phase;
                     draw_clock_screen();
-                } else if (marquee_active) {
-                    refresh_clock_footer();
+                } else {
+                    int framebuffer_changed = 0;
+
+                    if (second_tick) {
+                        last_sec = tmv.tm_sec;
+                        last_colon_phase = colon_phase;
+                        if (update_clock_second_tick(tmv.tm_sec, colon_phase) == 0) {
+                            framebuffer_changed = 1;
+                        } else {
+                            last_min = tmv.tm_min;
+                            last_story_phase = story_phase;
+                            draw_clock_screen();
+                        }
+                    }
+
+                    if (marquee_active) {
+                        redraw_clock_footer();
+                        framebuffer_changed = 1;
+                    }
+
+                    if (framebuffer_changed) (void)oled_flush();
                 }
             } else if (mode == 1) {
                 if (dirty || mode != last_mode) {

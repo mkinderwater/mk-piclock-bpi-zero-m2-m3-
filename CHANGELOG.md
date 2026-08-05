@@ -1,11 +1,183 @@
+## v1.9.17-bpi-m2-zero-r18 - 2026-08-04
+
+### Web module context cleanup
+
+- Removed the unused `$$` multi-element query helper from `app.js`.
+- Stopped exposing `$$` in the shared context supplied to all 11 GUI modules.
+- Preserved each module's direct, scoped `querySelectorAll(...)` usage.
+- Made no API or GUI behaviour changes.
+- Retained all BPI hardware, audio, GPIO, overlay, service, and installer behaviour.
+
+## v1.9.16-bpi-m2-zero-r17 - 2026-08-04
+
+### Story Mode network diagnostics access
+
+- Allowed the eight-second touch hold to open OLED network diagnostics while music or a story is playing.
+- Preserved a continuous diagnostic hold that begins during the Story Mode intro or title.
+- Kept short or incomplete intro-time presses suppressed so they cannot stop the story or start random music.
+- Continued audio playback behind the diagnostic screen.
+- Preserved alarm priority: an active alarm must be dismissed before diagnostics can open.
+- Retained all BPI hardware, audio, GPIO, overlay, service, and installer behaviour.
+
+## v1.9.15-bpi-m2-zero-r16 - 2026-07-27
+
+### Immediate alarm-footer refresh
+
+- Marked the OLED clock display dirty whenever an alarm is saved.
+- Turning the final enabled alarm off now removes the `ALARM` footer on the next display loop instead of waiting for the next minute redraw.
+- Alarm enable, time, and weekday changes now refresh the next-alarm footer immediately.
+- Retained R15 message layout, R14 alarm replay protection, R13 flicker-free OLED updates, and all BPI hardware and audio behavior.
+- Updated startup, API, diagnostics, logs, web cache, installation guide, and release identity to `1.9.15-bpi-m2-zero-r16`.
+- Retained HTTP API 1.26 and private IPC 16.
+
+## v1.9.14-bpi-m2-zero-r15 - 2026-07-24
+
+### Full-size message artwork and corrected GUI previews
+
+- Restored sent-message artwork to the normal 96x48 clock viewport.
+- Aligned message artwork at X=2 with the first pixel of the `ALARM` footer text.
+- Added a dedicated 144x48 message text viewport at X=106, Y=8.
+- Reduced message TrueType text to an independent 9px through 12px range.
+- Reduced built-in fallback message text from scale 2 to scale 1.
+- Added width and height validation so accepted messages match the OLED layout.
+- Changed Day Images and Bedtime Images GUI thumbnails from square previews to 2:1 previews.
+- Kept the browser message preview and physical OLED on the same framebuffer renderer.
+- Retained R14 alarm replay protection, R13 flicker-free OLED updates, and all BPI hardware and audio behavior.
+- Updated startup, API, diagnostics, logs, web cache, installation guide, and release identity to `1.9.14-bpi-m2-zero-r15`.
+- Retained HTTP API 1.26 and private IPC 16.
+
+## v1.9.10-bpi-m2-zero-r14 - 2026-07-24
+
+### Persistent alarm replay protection
+
+- Persisted each alarm's last-fired local date before playback starts.
+- Prevented an alarm interrupted by power loss or a service restart from replaying later on the same date.
+- Migrated the existing `last_successful_alarm` timestamp into matching alarm slots on first startup.
+- Preserved the replay guard when only volume, music, or enabled state changes.
+- Reset the guard when an alarm's time or weekday schedule changes.
+- Retained the R13 flicker-free OLED renderer and all BPI R12 hardware and audio behavior.
+- Updated the startup, API, diagnostics, logs, web cache, installation guide, and release identity to `1.9.10-bpi-m2-zero-r14`.
+- Retained HTTP API 1.26 and private IPC 16.
+
+## v1.9.10-bpi-m2-zero-r13 - 2026-07-24
+
+### Flicker-free artwork and wider image pipeline
+
+- Ported the verified v1.9.10 second-tick isolation to the Banana Pi M2 Zero branch.
+- Cached the clock colon in on and off layers and limited normal second ticks to colon bytes plus the seconds line.
+- Replaced the single dirty bounding rectangle with separate overlapping dirty row bands.
+- Synchronized direct partial writes with the previous-frame tracker.
+- Increased the clock image window from 64x48 to 96x48.
+- Changed new image assets to canonical 128x64 RAW8 with a centred 2:1 crop.
+- Removed legacy 64x64 RAW8 and packed RAW4 decoding.
+- Retained conditional alarm notices and the full-width music footer.
+- Retained the R12 Allwinner GPIO profile, custom MAX98357A overlay, PA1 SD/EN control, 5 ms delay, 256x master clock, ALSA discovery, and forced stereo framing.
+- Updated the startup, API, diagnostics, logs, web cache, installation guide, and pinouts to `1.9.10-bpi-m2-zero-r13`.
+- Retained HTTP API 1.26 and private IPC 16.
+
+## v1.9.5-bpi-m2-zero-r12 - 2026-07-23
+
+### Preferred platform and Wi-Fi antenna guidance
+
+- Identified the Banana Pi M2 Zero as the preferred platform for new mk-piclock builds.
+- Documented that an external 2.4 GHz Wi-Fi antenna is likely required for reliable enclosed-clock operation.
+- Recommended treating the antenna as a normal build item and checking signal strength before final assembly.
+- Made no application, GPIO, audio, overlay, or installer changes.
+- Retained HTTP API 1.26 and private IPC 16.
+
+## v1.9.5-bpi-m2-zero-r11 - 2026-07-23
+
+### Conditional alarm footer and amplifier shutdown
+
+- Removed `ALARM OFF` from the OLED footer when no alarm is scheduled.
+- Kept the next alarm time visible only when an alarm exists.
+- Kept all alarm notices hidden while music metadata is displayed.
+- Added MAX98357A SD/EN control on PA1, physical pin 11, with a 5 ms enable delay.
+- Updated `INSTALL.md` and `pinouts.md` for the new amplifier control wiring.
+- Kept overlay installation manual and retained the accepted R5 audio path.
+- Retained HTTP API 1.26 and private IPC 16.
+
+## v1.9.5-bpi-m2-zero-r11 - 2026-07-23
+
+### Music-only OLED footer
+
+- Hid `ALARM OFF` and the next alarm time while song metadata is displayed.
+- Allowed `Song - Artist` to use the full footer width.
+- Restored the alarm indicator and date automatically when playback ends.
+- Retained the R8 separator removal, R7 pinout documentation, and accepted R5 audio behavior.
+- Retained HTTP API 1.26 and private IPC 16.
+
+## v1.9.5-bpi-m2-zero-r9 - 2026-07-23
+
+### Persistent alarm indicator during music
+
+- Kept `ALARM OFF` or the next alarm time visible while song and artist metadata is displayed.
+- Reserved the alarm label area before rendering music metadata.
+- Drew the alarm status as the final footer layer so marquee updates cannot cover it.
+- Retained the R8 separator removal and five-pixel gap.
+- Retained HTTP API 1.26 and private IPC 16.
+
+## v1.9.5-bpi-m2-zero-r8 - 2026-07-23
+
+### Trust-the-instructions installer
+
+- Removed prerequisite and device checks from the `make install` execution path.
+- Removed future-dated source normalization from the default build path.
+- Replaced conditional user and group probes with a declarative `systemd-sysusers` file.
+- Made installation root-only and removed automatic sudo detection.
+- Kept boot and Device Tree setup outside the application installer.
+- Changed dependency examples to `apt-get` and explicitly retained the `fonts-dejavu` package.
+- Retained the corrected MAX98357A overlay and mono-to-dual-mono playback.
+- Retained HTTP API 1.26 and private IPC 16.
+
+## v1.9.5-bpi-m2-zero-r4 - 2026-07-23
+
+### Application-only installer
+
+- Removed automatic MAX98357A overlay installation and validation from `make install`.
+- Removed the bundled hardware installer script.
+- Kept the corrected overlay source with `simple-audio-card,mclk-fs = <256>` for explicit manual installation.
+- Limited `make install` to application users, permissions, binaries, assets, web files, systemd units, and service startup.
+- Made the application installer leave `/boot`, `armbianEnv.txt`, Device Tree overlays, and board rebooting untouched.
+- Updated `INSTALL.md` with separate hardware setup, reboot, verification, build, and application-install stages.
+- Retained mono MP3 storage and dual-mono stereo PCM playback.
+- Retained HTTP API 1.26 and private IPC 16.
+
+## v1.9.5-bpi-m2-zero-r3 - 2026-07-23
+
+### Installer-enforced audio corrections
+
+- Made `make install` validate and install the bundled MAX98357A overlay.
+- Verified the target board, H3 overlay prefix, and required SPI0 settings before installation.
+- Required `simple-audio-card,mclk-fs = <256>` in the source overlay.
+- Added post-install DTBO inspection to verify the compiled 256x master-clock setting.
+- Moved the mono-to-dual-mono playback requirement into the BPI hardware profile.
+- Kept API music transcoding mono while decoding it to a standard two-slot I2S frame.
+- Updated installation, verification, upgrade, and slow-audio troubleshooting instructions.
+- Retained HTTP API 1.26 and private IPC 16.
+
+## v1.9.5-bpi-m2-zero-r2 - 2026-07-23
+
+### Banana Pi audio corrections
+
+- Added `simple-audio-card,mclk-fs = <256>` to the MAX98357A overlay.
+- Forced mono MP3 sources to two-channel PCM during playback to preserve normal speed and pitch.
+- Retained the existing proven MAX98357A SD/EN wiring.
+
+## v1.9.5-bpi-m2-zero - 2026-07-23
+
+### Banana Pi M2 Zero port
+
+- Added a dedicated BPI-M2 Zero hardware profile for Armbian 26 Minimal.
+- Mapped OLED reset, OLED D/C, touch, and RGB outputs to confirmed gpiochip0 offsets.
+- Added the BPI MAX98357A I2S overlay while preserving PA21 for touch.
+- Added persistent SPI and GPIO permissions for the restricted core service.
+- Added MAX98357A ALSA card discovery and an optional device override.
+- Generalized board identity diagnostics and added a machine-ID Inventory ID fallback.
+- Replaced installation and wiring documentation with BPI-M2 Zero instructions.
+- Retained HTTP API 1.26 and private IPC 16.
+
 ## v1.9.5 - 2026-07-17
-
-### MAX98357A shutdown control documentation refresh
-
-- Changed the recommended overlay to `dtoverlay=max98357a,sdmode-pin=4`.
-- Added MAX98357A SD / EN wiring on BCM GPIO4, physical pin 7.
-- Documented the upgrade path from `no-sdmode` and noted that no application rebuild is required.
-- Updated the complete connection table, 40-pin header map, GPIO list, pre-power checklist, installation guide, and sound troubleshooting.
 
 ### Fixed-position clock release
 
@@ -581,6 +753,9 @@ The following work was completed throughout earlier v1.6 releases. Some intermed
 
 | Product | HTTP API | Private IPC | Notes |
 | --- | ---: | ---: | --- |
+| 1.9.17-bpi-m2-zero-r18 | 1.26 | 16 | Removed unused shared `$$` GUI query helper |
+| 1.9.16-bpi-m2-zero-r17 | 1.26 | 16 | Network diagnostics during Story Mode and audio playback |
+| 1.9.15-bpi-m2-zero-r16 | 1.26 | 16 | Immediate OLED alarm-footer refresh after alarm changes |
 | 1.9.5 | 1.26 | 16 | Fixed-position clock and RAW8 image release |
 | 1.8.4 | 1.26 | 16 | Font-independent clock anchoring and RAW8 images |
 | 1.8.3 | 1.26 | 16 | Final footer alignment and release packaging |

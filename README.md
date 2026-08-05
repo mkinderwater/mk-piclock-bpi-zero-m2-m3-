@@ -1,20 +1,51 @@
-# mk-piclock v1.9.5
+# mk-piclock v1.9.17 BPI-M2 Zero R18
 
-mk-piclock is a native C bedside alarm clock for Raspberry Pi Zero and Zero 2 W. It drives a 256x64 SSD1322 OLED, MAX98357A I2S amplifier, speaker, TTP223B touch sensor, and optional RGB LED.
+mk-piclock is a native C bedside alarm clock for the Banana Pi M2 Zero running Armbian 26 Minimal. It drives a 256x64 SSD1322 OLED, MAX98357A I2S amplifier, speaker, TTP223B touch sensor, and optional RGB LED.
 
 The project was created for my daughter Rylie. It is designed to behave like a simple bedside appliance, not a general-purpose computer.
 
-## What's new in v1.9.5
+## What's new in v1.9.17-bpi-m2-zero-r18
+
+- Removed the unused `$$` multi-element query helper from the shared GUI module context. None of the 11 modules used it, so this is a dead-code cleanup with no behaviour change.
+- Allowed the eight-second touch hold to open OLED network diagnostics while music or a story is playing.
+- Preserved a diagnostic hold that begins during the Story Mode intro or title.
+- Continued audio playback behind the diagnostic screen while keeping active alarms as the highest touch priority.
+- Retained the v1.9.15 immediate alarm-footer refresh, R15 message layout, R14 alarm replay protection, and R13 flicker-free OLED updates.
+- Retained the proven BPI audio path: automatic MAX98357A ALSA discovery, mono-to-dual-mono decoding, PA1 SD/EN control, 5 ms enable delay, and `mclk-fs = <256>`.
+- Retained the BPI gpiochip0 mapping, restricted-service permissions, custom Device Tree overlay, and application-only installer.
+- Advanced startup, API, diagnostics, logs, and browser cache identity to `1.9.17-bpi-m2-zero-r18`.
+
+## Preferred hardware platform
+
+For new mk-piclock builds, the **Banana Pi M2 Zero is our preferred platform**. In this clock design it provides clean MAX98357A audio, reliable amplifier shutdown between sounds, and excellent overall operation under Armbian. Raspberry Pi Zero clocks remain supported, but the BPI-M2 Zero is the recommended board for new units.
+
+## Wi-Fi antenna
+
+The BPI-M2 Zero has onboard Wi-Fi, but an **external 2.4 GHz Wi-Fi antenna is likely required** for reliable use, especially after the board is installed inside the clock enclosure. Treat a compatible antenna for the board's external antenna connector as part of the normal build. Position it away from the OLED, MAX98357A amplifier, speaker wiring, and power wiring where practical.
+
+Confirm stable signal strength from the installed clock location before final assembly.
+
+## BPI-M2 Zero platform
+
+- Dedicated Allwinner GPIO profile: OLED lines 0/2, touch line 21, RGB lines 7/8/9.
+- Armbian SPI configuration and a bundled MAX98357A I2S overlay.
+- Manually installed MAX98357A overlay with `mclk-fs = <256>` and PA1 SD/EN control.
+- Mono MP3 storage with dual-mono stereo PCM playback for correct H2+/H3 I2S timing.
+- Persistent udev permissions for restricted SPI and GPIO service access.
+- Automatic MAX98357A ALSA selection.
+- BPI-specific install and pinout documentation.
+- Complete v1.9.17 shared display and application feature set retained.
+
+## Shared application features
 
 - Rebuilt TrueType and OpenType clock rendering around a fixed-slot off-screen canvas.
 - Measured the final minute digit after OLED coverage quantization and anchored its last visible pixel to the shared X=253 date/music edge.
 - Kept every hour, colon, and minute position in a stable slot so digit-width changes cannot move the clock.
-- Preserved exact two-pixel outer padding, footer alignment, full-height separator, and the consolidated GUI design system.
-- Expanded the normal clock image area to a safe 64x48 window for a 24-hour clock layout.
-- Replaced early 4-bit image conversion with an 8-bit grayscale RAW source, high-quality resize, and one final OLED quantization pass.
+- Preserved exact two-pixel outer padding, footer alignment, and the consolidated GUI design system.
+- Expanded the normal clock image area to a safe 96x48 window for an `XX:XX` clock layout.
+- Uses one canonical 128x64 RAW8 grayscale source, high-quality resize, and one final OLED quantization pass.
 - Removed the OLED Wi-Fi footer status; network details remain in diagnostics.
-- Replaced the generic enabled-alarm label with the next scheduled alarm time or `ALARM OFF`.
-- Added a dynamically positioned vertical pixel separator after the alarm label.
+- Replaced the generic alarm label with the next scheduled alarm time; no label is shown when no alarm is scheduled.
 - Right-aligned song metadata to the same edge as the date, with marquee scrolling for long titles.
 - Standardized every GUI card heading with the same divider, spacing, and title alignment.
 - Changed inactive sound status from `Quiet` to `None` across the GUI.
@@ -22,11 +53,9 @@ The project was created for my daughter Rylie. It is designed to behave like a s
 - Removed the duplicate divider beneath the Web password description.
 - Added matching headings to Story playback and Activity history.
 - Replaced the two-step font controls with one Clock font selector that rescans installed Linux fonts whenever the Display page loads.
-- Matched the dynamic vertical footer separator to the exact OLED brightness of the horizontal seconds line.
 - Updated browser asset versions so the polished GUI loads without stale cached files.
 - Retained the production display and code cleanup introduced in v1.8.0.
 - Advanced HTTP API to 1.26 for Linux font discovery; private IPC remains 16.
-- Managed the MAX98357A SD / EN pin through BCM GPIO4 to silence the amplifier when playback is idle.
 
 ## Features
 
@@ -37,23 +66,22 @@ The project was created for my daughter Rylie. It is designed to behave like a s
 - Blinking colon
 - Day and bedtime image libraries
 - Automatic image rotation
-- Next-alarm status in the footer
-- Dynamically placed pixel separator between alarm status and date or song metadata
+- Next-alarm status in the footer only when an alarm is scheduled
 - OLED brightness control
 - Separate bedtime schedule and brightness
 - Yellow, green, or white panel selection for browser previews
 - Built-in OLED fonts plus dynamically discovered Linux and uploaded TrueType or OpenType fonts
 - Exact 256x64 live framebuffer preview on the Home page
 
-The normal footer uses one baseline:
+The normal footer shows the next scheduled alarm only when one exists:
 
 ```text
-ALARM 6:00AM |                  FRIDAY, JULY 17 2026
+ALARM 6:00AM                  FRIDAY, JULY 17 2026
 ```
 
-The separator is drawn directly as a vertical pixel line and is positioned from the actual alarm-label width. When no alarm is enabled, the footer shows `ALARM OFF`. When an alarm is enabled, it shows the next scheduled time, such as `ALARM 6:00AM` or `ALARM 11:00PM`. In 24-hour mode it uses 24-hour time.
+When no alarm is scheduled, only the date is shown. In 24-hour mode the alarm time uses 24-hour notation.
 
-Song metadata replaces the date in the same right-aligned region. Short titles end at the exact date right edge. Longer titles begin from that same right edge and use the existing marquee animation. Wi-Fi details are available only through the touch-activated network diagnostics screen.
+During music playback, `Song - Artist` replaces the entire footer. No alarm notice or date is shown until playback ends. Short metadata ends at the date right edge; longer metadata uses the marquee animation. Wi-Fi details are available only through the touch-activated network diagnostics screen.
 
 When no uploaded or explicitly selected font applies, the default clock font is DejaVu Sans Mono from the standard Linux `fonts-dejavu` package. An uploaded font takes precedence and remains selected; if the selected upload is removed, another uploaded font is selected when available, otherwise the clock returns to DejaVu Sans Mono. The GUI rescans `/usr/share/fonts` and `/usr/local/share/fonts` whenever the Display page loads, so installed Linux fonts appear automatically without being copied into the application. If the chosen system font later disappears, the clock falls back to its built-in renderer.
 
@@ -77,6 +105,7 @@ When an alarm starts:
 - browser stop controls cannot dismiss the alarm
 - an unreadable or missing song falls back to the protected built-in alarm
 - the alarm stops after 30 minutes if nobody presses the sensor
+- its occurrence is committed before audio starts, so restarting or power-cycling the clock cannot replay that alarm later on the same local date
 
 The fallback alarm is installed at:
 
@@ -96,7 +125,7 @@ It is retained during factory reset and is not part of the user music library.
 - Ten short taps within eight seconds: play a random story when Story Mode is enabled
 - Any touch press: blink the RGB LED using the selected touch-feedback colour
 
-The music action runs only when the sensor is released. Keep holding to open diagnostics instead, so the same press cannot start music. A diagnostic hold is not counted toward Story Mode.
+The music action runs only when the sensor is released. Keep holding to open diagnostics instead, so the same press cannot start music. Diagnostics can open while music or a story continues playing, including when the hold begins during the Story Mode intro or title. A diagnostic hold is not counted toward Story Mode. Active alarms must still be dismissed first.
 
 Alarms cannot be dismissed from the browser. The physical touch sensor must be pressed.
 
@@ -140,9 +169,13 @@ The preview is rendered by `mk-piclock-core` using the same framebuffer, font me
 
 ### Images
 
-Day Images and Bedtime Images use the uploaded PNG as the retained original. The API creates a 64x64, 8-bit grayscale `.raw` source for fast native rendering. The source remains unquantized until the clock knows the final on-screen size; it is then cropped, bilinear-resized, ordered-dithered, and converted once to the SSD1322's 16 grayscale levels. This avoids the visible loss caused by resizing an image that was already reduced to 4-bit. Existing packed 4-bit `.raw` files remain readable, although re-uploading the original PNG regenerates them at the higher internal quality.
+For best results, upload artwork close to a 2:1 aspect ratio, ideally 128x64 or larger. Square images remain supported but lose their upper and lower edges when centre-cropped for the wider clock window.
 
-The regular 24-hour clock screen reserves a maximum 64x48 image window at X=2, Y=2. It keeps at least two blank pixels from the screen edge, seconds line, and first visible clock pixel. An unusually wide selected font may reduce the image width rather than violating that margin.
+Day Images and Bedtime Images retain the uploaded PNG and create one canonical 128x64, 8-bit grayscale `.raw` source for native rendering. The source remains unquantized until the clock knows the final on-screen size. It is then bilinear-resized, ordered-dithered, and converted once to the SSD1322's 16 grayscale levels.
+
+The normal clock screen reserves a maximum 96x48 image window at X=2, Y=2. It keeps at least two blank pixels from the screen edge, seconds line, and first visible clock pixel. An unusually wide selected font may reduce the image width rather than violating that margin.
+
+Older 64x64 RAW8 and packed RAW4 files are not supported. Delete the existing Day Images and Bedtime Images before upgrading, then upload the PNG artwork again.
 
 Day Images and Bedtime Images each support:
 
@@ -184,7 +217,7 @@ Before OLED rendering, the title and artist are filtered against the built-in 5x
 
 A batch of MP3 files may be uploaded at one time. A new upload is refused while any song from the current batch is queued or processing.
 
-The full selection is validated and staged before any job is queued. If staging or queueing fails, the staged files are rolled back instead of leaving a partial batch. This keeps upload validation and transcoding from competing for CPU, memory, and storage on the Raspberry Pi.
+The full selection is validated and staged before any job is queued. If staging or queueing fails, the staged files are rolled back instead of leaving a partial batch. This keeps upload validation and transcoding from competing for CPU, memory, and storage on the clock.
 
 **Clear Queue** deletes waiting jobs and their temporary source files. It does not interrupt the file currently transcoding.
 
@@ -271,20 +304,20 @@ The System page provides live diagnostics without launching external commands.
 
 #### Device identity
 
-- short Inventory ID derived from the Raspberry Pi board serial
-- full Raspberry Pi board serial
-- Raspberry Pi board revision
+- short Inventory ID derived from the board serial or OS machine ID
+- board serial when exposed by the kernel
+- board revision when exposed by the kernel
 - OS machine ID
 - CPU signature for processor identification
 
-Use the Inventory ID or Raspberry Pi serial to track a physical clock. The OS machine ID can change after reimaging, and the CPU signature is not unique.
+Use the Inventory ID or board serial to track a physical clock. The OS machine ID can change after reimaging, and the CPU signature is not unique.
 
-#### Release and Raspberry Pi platform
+#### Release and Banana Pi platform
 
 - installed release version
 - HTTP API version
 - API compile date and time
-- Raspberry Pi model
+- Banana Pi hardware model
 - operating system name
 - OS version and codename
 - kernel version
@@ -417,55 +450,41 @@ MP3 decoding, MP3 encoding, ZIP backup and restore, network inspection, platform
 
 The Makefile and installation steps use normal shell tools. This restriction applies to the installed runtime services.
 
-## Time and NTP on Raspberry Pi OS Trixie
+## Time and NTP on Armbian
 
 mk-piclock reads the Linux system clock. It does not contact an NTP server itself.
 
-Raspberry Pi OS Lite based on Debian 13 Trixie normally uses `systemd-timesyncd` for network time synchronization. Set the timezone and confirm synchronization during installation:
-
 ```bash
-sudo timedatectl set-timezone America/Edmonton
-sudo timedatectl set-ntp true
-
+timedatectl set-timezone America/Edmonton
+timedatectl set-ntp true
 timedatectl status
-timedatectl show -p NTPSynchronized
 ```
 
-Expected results include:
-
-```text
-System clock synchronized: yes
-NTP service: active
-NTPSynchronized=yes
-```
-
-Without a battery-backed real-time clock, correct time after a power loss depends on the Pi restoring time and reaching a time source.
+The BPI-M2 Zero has no battery-backed real-time clock in this build. Correct time after a power loss depends on Linux restoring time and reaching a network time source.
 
 ## Supported platform
 
-Recommended operating system:
-
 ```text
-Raspberry Pi OS Lite
-Debian 13 Trixie
+Banana Pi M2 Zero
+Armbian 26 Minimal
+32-bit ARM current kernel
 ```
 
-Recommended hardware:
+Required clock hardware:
 
-- Raspberry Pi Zero W or Zero 2 W
 - SSD1322 256x64 OLED
 - MAX98357A I2S amplifier
 - 4-ohm, 3-watt speaker
 - TTP223B touch sensor
 - common-cathode RGB LED with one resistor per colour channel
 
-See `pinouts.md` before applying power. The MAX98357A SD / EN pin connects to BCM GPIO4, physical pin 7, and `/boot/firmware/config.txt` uses `dtoverlay=max98357a,sdmode-pin=4`.
+See `pinouts.md` before applying power.
 
 ## Build dependencies
 
 ```bash
-sudo apt update
-sudo apt install --no-install-recommends -y \
+apt-get update
+apt-get install --no-install-recommends -y \
   build-essential \
   pkg-config \
   libgpiod-dev \
@@ -476,20 +495,18 @@ sudo apt install --no-install-recommends -y \
   libmpg123-dev \
   libmp3lame-dev \
   libmicrohttpd-dev \
+  device-tree-compiler \
   unzip
 ```
 
-`libmp3lame-dev` provides the in-process MP3 encoder.
-
 ## Quick installation
 
-After configuring SPI and the MAX98357A overlay as described in `INSTALL.md`:
+After configuring `/boot/armbianEnv.txt`, manually installing the included MAX98357A overlay, and rebooting as described in `INSTALL.md`:
 
 ```bash
 make clean
 make -j2
 make install
-sudo systemctl restart mk-piclock-core.service mk-piclock-api.service
 ```
 
 Open:
@@ -498,7 +515,7 @@ Open:
 http://<clock-ip>:8080/
 ```
 
-Do not run `sudo make install`. The Makefile invokes `sudo` only for privileged installation steps.
+Run `make install` as root. It does not use `sudo` or validate hardware, dependencies, boot settings, users, groups, or device availability.
 
 ## Storage
 
@@ -534,7 +551,8 @@ sudo journalctl -f \
 
 ## Known limitations
 
-- GPIO-controlled MAX98357A shutdown removes post-playback static and reduces idle hiss. A small transition click can still vary by amplifier module, speaker, power supply, and wiring.
+- The BPI-M2 Zero's enclosed Wi-Fi performance may be weak without an external 2.4 GHz antenna; plan to install one and verify signal strength before final assembly.
+- The MAX98357A and speaker may make a small pop when audio starts or stops.
 - **Clear Queue** removes waiting MP3 jobs but does not cancel the active transcode.
 - The clock has no built-in battery-backed real-time clock. Accurate time after startup depends on Linux time restoration or NTP. The GUI warns when the clock is not synchronized.
 - Restore accepts backup ZIP files generated by mk-piclock. Other ZIP compression formats are rejected.
@@ -547,12 +565,12 @@ sudo journalctl -f \
 ## Versions
 
 ```text
-Product:     1.9.5
+Product:     1.9.17-bpi-m2-zero-r18
 HTTP API:    1.26
 Private IPC: 16
 ```
 
-Install the core and API from the same release, then restart both services. Installation replaces the complete web tree, and every GUI asset uses `Cache-Control: no-store`, preventing retired or cached files from surviving an upgrade.
+Install the core and API from the same release. `make install` does not modify Armbian boot settings or Device Tree overlays. Hardware configuration is completed manually before application installation. Installation replaces the complete web tree, and every GUI asset uses `Cache-Control: no-store`, preventing retired or cached files from surviving an upgrade.
 
 ## Documentation
 

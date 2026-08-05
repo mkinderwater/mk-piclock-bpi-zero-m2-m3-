@@ -422,14 +422,15 @@ details.card > summary::marker,
 .image-library-module .image-library-summary { margin-top: 0; }
 .image-library-module .image-card-layout {
     display: grid;
-    grid-template-columns: 82px minmax(0, 1fr);
+    grid-template-columns: 128px minmax(0, 1fr);
     gap: 12px;
     align-items: start;
 }
 .image-library-module .image-preview-img,
 .image-library-module .image-preview-missing {
-    width: 82px;
-    height: 82px;
+    width: 128px;
+    height: 64px;
+    aspect-ratio: 2 / 1;
     border: 1px solid var(--line-dark);
     border-radius: var(--control-radius);
     background: #101820;
@@ -491,9 +492,9 @@ details.card > summary::marker,
 }
 
 @media (max-width: 600px) {
-    .image-library-module .image-card-layout { grid-template-columns: 64px minmax(0, 1fr); }
+    .image-library-module .image-card-layout { grid-template-columns: 96px minmax(0, 1fr); }
     .image-library-module .image-preview-img,
-    .image-library-module .image-preview-missing { width: 64px; height: 64px; }
+    .image-library-module .image-preview-missing { width: 96px; height: 48px; }
 }
 
 @media (max-width: 560px) {

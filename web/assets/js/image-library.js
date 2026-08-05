@@ -21,6 +21,7 @@ export async function mountImageLibrary(ctx, options) {
                       data-error-text="The images could not be added">
                     <label for="image-upload-files">Choose PNG files</label>
                     <input id="image-upload-files" type="file" name="files" accept="image/png,.png" multiple required>
+                    <p class="small">Use 2:1 PNG artwork such as 128 × 64. The preview and clock file keep that 2:1 shape.</p>
                     <button class="btn" type="submit">Add ${ctx.html(options.labelPlural)}</button>
                 </form>
                 <div class="field-row image-library-summary">

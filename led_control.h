@@ -3,11 +3,12 @@
 
 #include <stdint.h>
 
+#include "hardware_profile.h"
 #include "ipc_protocol.h"
 
-#define MP_LED_GPIO_RED 5
-#define MP_LED_GPIO_GREEN 6
-#define MP_LED_GPIO_BLUE 13
+#define MP_LED_GPIO_RED MP_GPIO_LED_RED
+#define MP_LED_GPIO_GREEN MP_GPIO_LED_GREEN
+#define MP_LED_GPIO_BLUE MP_GPIO_LED_BLUE
 #define MP_LED_PWM_HZ 200
 #define MP_LED_PWM_LEVELS 32
 

@@ -237,22 +237,26 @@ static unsigned char rgba_luma_at(const unsigned char *rgba, size_t stride,
 
 static unsigned char rgba_luma_bilinear(const unsigned char *rgba, size_t stride,
                                         int width, int height,
-                                        int crop_x, int crop_y, int crop,
+                                        int crop_x, int crop_y,
+                                        int crop_width, int crop_height,
                                         int dx, int dy) {
-    int64_t fx = ((int64_t)(2 * dx + 1) * crop * 65536) /
+    int64_t fx = ((int64_t)(2 * dx + 1) * crop_width * 65536) /
                  (2 * MP_IMAGE_WIDTH) - 32768;
-    int64_t fy = ((int64_t)(2 * dy + 1) * crop * 65536) /
+    int64_t fy = ((int64_t)(2 * dy + 1) * crop_height * 65536) /
                  (2 * MP_IMAGE_HEIGHT) - 32768;
     if (fx < 0) fx = 0;
     if (fy < 0) fy = 0;
-    int64_t max_fp = (int64_t)(crop - 1) << 16;
-    if (fx > max_fp) fx = max_fp;
-    if (fy > max_fp) fy = max_fp;
+    int64_t max_x_fp = (int64_t)(crop_width - 1) << 16;
+    int64_t max_y_fp = (int64_t)(crop_height - 1) << 16;
+    if (fx > max_x_fp) fx = max_x_fp;
+    if (fy > max_y_fp) fy = max_y_fp;
 
     int x0 = crop_x + (int)(fx >> 16);
     int y0 = crop_y + (int)(fy >> 16);
     int x1 = x0 + 1;
     int y1 = y0 + 1;
+    if (x1 >= crop_x + crop_width) x1 = crop_x + crop_width - 1;
+    if (y1 >= crop_y + crop_height) y1 = crop_y + crop_height - 1;
     int wx = (int)(fx & 0xFFFF);
     int wy = (int)(fy & 0xFFFF);
 
@@ -290,22 +294,35 @@ static int convert_png_to_raw(const char *png_path, const char *raw_path) {
 
     int src_w = (int)image.width;
     int src_h = (int)image.height;
-    int crop = src_w < src_h ? src_w : src_h;
-    int crop_x = (src_w - crop) / 2;
-    int crop_y = (src_h - crop) / 2;
+    int crop_width = src_w;
+    int crop_height = src_h;
+
+    /* Fill the retained 2:1 source without distortion. Wide uploads crop at
+       the sides; tall or square uploads crop equally at the top and bottom. */
+    if ((long long)src_w * MP_IMAGE_HEIGHT >
+        (long long)src_h * MP_IMAGE_WIDTH) {
+        crop_width = (src_h * MP_IMAGE_WIDTH) / MP_IMAGE_HEIGHT;
+    } else if ((long long)src_w * MP_IMAGE_HEIGHT <
+               (long long)src_h * MP_IMAGE_WIDTH) {
+        crop_height = (src_w * MP_IMAGE_HEIGHT) / MP_IMAGE_WIDTH;
+    }
+    if (crop_width < 1) crop_width = 1;
+    if (crop_height < 1) crop_height = 1;
+    int crop_x = (src_w - crop_width) / 2;
+    int crop_y = (src_h - crop_height) / 2;
     unsigned char raw[MP_IMAGE_RAW_BYTES];
 
     for (int y = 0; y < MP_IMAGE_HEIGHT; y++) {
         for (int x = 0; x < MP_IMAGE_WIDTH; x++) {
-            if (crop >= MP_IMAGE_WIDTH && crop >= MP_IMAGE_HEIGHT) {
-                int sx0 = crop_x + (x * crop) / MP_IMAGE_WIDTH;
-                int sx1 = crop_x + ((x + 1) * crop) / MP_IMAGE_WIDTH;
-                int sy0 = crop_y + (y * crop) / MP_IMAGE_HEIGHT;
-                int sy1 = crop_y + ((y + 1) * crop) / MP_IMAGE_HEIGHT;
+            if (crop_width >= MP_IMAGE_WIDTH && crop_height >= MP_IMAGE_HEIGHT) {
+                int sx0 = crop_x + (x * crop_width) / MP_IMAGE_WIDTH;
+                int sx1 = crop_x + ((x + 1) * crop_width) / MP_IMAGE_WIDTH;
+                int sy0 = crop_y + (y * crop_height) / MP_IMAGE_HEIGHT;
+                int sy1 = crop_y + ((y + 1) * crop_height) / MP_IMAGE_HEIGHT;
                 if (sx1 <= sx0) sx1 = sx0 + 1;
                 if (sy1 <= sy0) sy1 = sy0 + 1;
-                if (sx1 > crop_x + crop) sx1 = crop_x + crop;
-                if (sy1 > crop_y + crop) sy1 = crop_y + crop;
+                if (sx1 > crop_x + crop_width) sx1 = crop_x + crop_width;
+                if (sy1 > crop_y + crop_height) sy1 = crop_y + crop_height;
 
                 uint64_t sum = 0;
                 uint64_t count = 0;
@@ -319,7 +336,8 @@ static int convert_png_to_raw(const char *png_path, const char *raw_path) {
                     ? (unsigned char)((sum + count / 2) / count) : 0;
             } else {
                 raw[y * MP_IMAGE_WIDTH + x] = rgba_luma_bilinear(
-                    rgba, stride, src_w, src_h, crop_x, crop_y, crop, x, y);
+                    rgba, stride, src_w, src_h, crop_x, crop_y,
+                    crop_width, crop_height, x, y);
             }
         }
     }
