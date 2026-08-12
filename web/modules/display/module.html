@@ -1,13 +1,12 @@
 <section class="panel display-module">
     <div class="card">
         <h2>Clock name</h2>
-        <p class="page-intro">This appears at the top of the controls and when the clock starts.</p>
+        <p class="page-intro">This appears at the top of the controls.</p>
         <form method="POST" action="/api/v1/config/personalization" data-busy-text="Saving clock name..." data-success-text="Clock name saved" data-error-text="Clock name could not be saved">
             <label for="clock-name">Name</label>
-            <input id="clock-name" type="text" name="clock_name" maxlength="63" placeholder="Rylie Bear">
+            <input id="clock-name" type="text" name="clock_name" maxlength="63" placeholder="Adult Clock">
             <button class="btn" type="submit">Save name</button>
         </form>
-        <p class="small no-margin">Startup message: <strong>Hi <span id="startup-name-preview">...</span></strong> · Version <span id="startup-version-preview">...</span></p>
     </div>
 
     <div class="card">
@@ -40,29 +39,24 @@
                 <div><label for="bedtime-start">Starts at</label><input id="bedtime-start" type="time" name="bedtime_start" value="21:00"></div>
                 <div><label for="bedtime-end">Ends at</label><input id="bedtime-end" type="time" name="bedtime_end" value="07:00"></div>
             </div>
-            <label for="bedtime-music-enabled">Allow touch music during bedtime</label>
-            <select id="bedtime-music-enabled" name="bedtime_music_enabled">
-                <option value="0">No</option>
-                <option value="1">Yes</option>
-            </select>
-            <p class="small">When disabled, holding the touch sensor cannot start music during bedtime hours. Alarms still work.</p>
             <button class="btn" type="submit">Save bedtime display</button>
         </form>
     </div>
 
     <div class="card">
         <h2>Clock display</h2>
-        <p class="page-intro">Choose the time format and clock font in one place.</p>
+        <p class="page-intro">Choose the time format, clock font, and INSIDE temperature font.</p>
         <form method="POST" action="/api/v1/config/display" id="font-form" data-busy-text="Saving clock display..." data-success-text="Clock display saved" data-error-text="Clock display could not be saved">
             <input type="hidden" id="oled-font-file" name="oled_font_file">
             <input type="hidden" id="oled-font" name="oled_font">
+            <input type="hidden" id="inside-font-file" name="inside_font_file">
             <label for="clock-24h-mode">Time format</label>
             <select id="clock-24h-mode" name="clock_24h_mode"><option value="0">12-hour, such as 7:30 PM</option><option value="1">24-hour, such as 19:30</option></select>
             <div class="field-row">
                 <div>
                     <label for="clock-font">Clock font</label>
                     <select id="clock-font" aria-describedby="clock-font-help"><option>Loading fonts...</option></select>
-                    <p class="small no-margin" id="clock-font-help">Uploaded fonts take precedence. Otherwise DejaVu Sans Mono is used when installed. The list is rebuilt each time this page loads.</p>
+                    <p class="small no-margin" id="clock-font-help">DejaVu Sans Mono is the installed default. Upload a TTF or OTF font below to use a different clock font.</p>
                 </div>
                 <div>
                     <label for="oled-font-size">Font size</label>
@@ -70,6 +64,9 @@
                 </div>
             </div>
             <div id="selected-font-preview" class="font-preview-area"><div class="small muted">Loading font preview...</div></div>
+            <label for="inside-font">INSIDE temperature font</label>
+            <select id="inside-font" aria-describedby="inside-font-help"><option>Loading fonts...</option></select>
+            <p class="small no-margin action-prelude" id="inside-font-help">Use the clock font or select a separate Linux or uploaded font for the large INSIDE temperature.</p>
             <button class="btn" type="submit">Save clock display</button>
         </form>
     </div>

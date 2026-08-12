@@ -3,10 +3,6 @@ export async function mount(ctx) {
     const previewFonts = new Map();
     const fontChoices = new Map();
     const fontBlobUrls = new Set();
-    ctx.signal.addEventListener('abort', () => {
-        fontBlobUrls.forEach(url => URL.revokeObjectURL(url));
-        fontBlobUrls.clear();
-    }, {once: true});
     let brightnessTimer = 0;
     let brightnessPending = null;
     let brightnessSending = false;
@@ -37,20 +33,18 @@ export async function mount(ctx) {
         const values = {
             '#clock-name': status.clock_name,
             '#bedtime-enabled': status.bedtime_enabled ? 1 : 0,
-            '#bedtime-music-enabled': status.bedtime_music_enabled ? 1 : 0,
             '#bedtime-start': start,
             '#bedtime-end': end,
             '#clock-24h-mode': status.clock_24h_mode ? 1 : 0,
             '#oled-color': status.oled_color || 'green',
             '#oled-font-file': status.oled_font_file,
-            '#oled-font': status.oled_font ?? 4,
-            '#oled-font-size': status.oled_font_size ?? 48
+            '#oled-font': status.oled_font ?? 0,
+            '#oled-font-size': status.oled_font_size ?? 48,
+            '#inside-font-file': status.inside_font_file || ''
         };
         Object.entries(values).forEach(([selector, value]) => ctx.setValue(selector, value));
         setBrightnessValue(status.bedtime_dim_percent ?? 35);
         previewOledColour(status.oled_color || 'green');
-        ctx.setText('#startup-name-preview', status.clock_name);
-        ctx.setText('#startup-version-preview', status.app_version);
     };
 
     const sendBrightnessPreview = async percent => {
@@ -100,7 +94,15 @@ export async function mount(ctx) {
                 document.fonts.add(font);
                 return font.load();
             })
-            .catch(() => {});
+            .catch(() => {
+                const entry = previewFonts.get(value);
+                if (entry?.font) document.fonts.delete(entry.font);
+                if (entry?.blobUrl) {
+                    URL.revokeObjectURL(entry.blobUrl);
+                    fontBlobUrls.delete(entry.blobUrl);
+                }
+                previewFonts.delete(value);
+            });
         return family;
     };
     const sample = value => `<div class="font-sample-box" style="font-family:'${ctx.html(registerFont(value))}',sans-serif"><div>ABCDEFGHIJKLMNOPQRSTUVWXYZ</div><div>1234567890</div></div>`;
@@ -109,15 +111,22 @@ export async function mount(ctx) {
         const choice = String(value || 'builtin:0');
         if (choice.startsWith('system:')) {
             ctx.setValue('#oled-font-file', choice);
-            ctx.setValue('#oled-font', 4);
+            ctx.setValue('#oled-font', Number.isFinite(Number(fonts?.builtin)) ? Number(fonts.builtin) : 0);
         } else if (choice.startsWith('upload:')) {
             ctx.setValue('#oled-font-file', choice.slice(7));
-            ctx.setValue('#oled-font', 4);
+            ctx.setValue('#oled-font', Number.isFinite(Number(fonts?.builtin)) ? Number(fonts.builtin) : 0);
         } else {
             const id = Number.parseInt(choice.slice(8), 10);
             ctx.setValue('#oled-font-file', '');
             ctx.setValue('#oled-font', Number.isFinite(id) ? id : 0);
         }
+    };
+
+    const setInsideFontChoice = value => {
+        const choice = String(value || 'clock');
+        if (choice.startsWith('system:')) ctx.setValue('#inside-font-file', choice);
+        else if (choice.startsWith('upload:')) ctx.setValue('#inside-font-file', choice.slice(7));
+        else ctx.setValue('#inside-font-file', '');
     };
 
     const updatePreview = () => {
@@ -129,7 +138,8 @@ export async function mount(ctx) {
             return;
         }
         if (choice.kind === 'builtin') {
-            ctx.$('#selected-font-preview').innerHTML = `<div class="font-preview-card"><div class="font-name">${ctx.html(choice.name)}</div><div class="font-sample-box mono"><div>ABCDEFGHIJKLMNOPQRSTUVWXYZ</div><div>1234567890</div></div><div class="small muted">Built-in OLED font preview is approximated in the browser.</div></div>`;
+            const builtinNote = 'Built-in OLED font preview is approximated in the browser.';
+            ctx.$('#selected-font-preview').innerHTML = `<div class="font-preview-card"><div class="font-name">${ctx.html(choice.name)}</div><div class="font-sample-box mono"><div>ABCDEFGHIJKLMNOPQRSTUVWXYZ</div><div>1234567890</div></div><div class="small muted">${builtinNote}</div></div>`;
             return;
         }
         const note = choice.kind === 'system'
@@ -142,18 +152,14 @@ export async function mount(ctx) {
         fonts = await ctx.json('/api/v1/assets/fonts');
         fontChoices.clear();
 
-        const builtinFonts = [...(fonts.builtin_fonts || [])];
-        if (Number(fonts.builtin) === 4 && !fonts.default_system_key &&
-            !builtinFonts.some(font => Number(font.id) === 4)) {
-            builtinFonts.push({id: 4, name: 'DejaVu Sans Mono (Linux fallback)'});
-        }
-        builtinFonts.sort((a, b) => Number(a.id) - Number(b.id));
+        const builtinFonts = [...(fonts.builtin_fonts || [])]
+            .sort((a, b) => Number(a.id) - Number(b.id));
         const systemFonts = [...(fonts.system_fonts || [])].sort((a, b) =>
             String(a.name || a.file).localeCompare(String(b.name || b.file), undefined, {sensitivity: 'base'})
         ).map(font => ({
             ...font,
             name: font.key === fonts.default_system_key
-                ? `${font.name || font.file} (Linux default)`
+                ? `${font.name || font.file} (Default)`
                 : (font.name || font.file)
         }));
         const uploadedFonts = [...(fonts.uploaded_fonts || [])].sort((a, b) =>
@@ -173,7 +179,6 @@ export async function mount(ctx) {
         let selectedChoice;
         if (String(fonts.selected || '').startsWith('system:')) selectedChoice = fonts.selected;
         else if (fonts.selected) selectedChoice = `upload:${fonts.selected}`;
-        else if (Number(fonts.builtin) === 4 && fonts.default_system_key) selectedChoice = fonts.default_system_key;
         else selectedChoice = `builtin:${Number.isFinite(Number(fonts.builtin)) ? Number(fonts.builtin) : 0}`;
 
         if (!fontChoices.has(selectedChoice)) {
@@ -203,6 +208,20 @@ export async function mount(ctx) {
         ctx.setValue('#oled-font-size', fonts.font_size ?? 48);
         setFontChoice(selectedChoice);
 
+        const savedInsideFont = String(ctx.$('#inside-font-file')?.value || '');
+        let selectedInsideChoice = 'clock';
+        if (savedInsideFont.startsWith('system:')) selectedInsideChoice = savedInsideFont;
+        else if (savedInsideFont) selectedInsideChoice = `upload:${savedInsideFont}`;
+        const insideMissing = selectedInsideChoice !== 'clock' && !fontChoices.has(selectedInsideChoice);
+        ctx.$('#inside-font').innerHTML = [
+            '<option value="clock">Same as clock font</option>',
+            systemOptions ? `<optgroup label="Linux system fonts">${systemOptions}</optgroup>` : '',
+            uploadedOptions ? `<optgroup label="Uploaded fonts">${uploadedOptions}</optgroup>` : '',
+            insideMissing ? `<optgroup label="Unavailable"><option value="${ctx.html(selectedInsideChoice)}">Unavailable saved font</option></optgroup>` : ''
+        ].join('');
+        ctx.setValue('#inside-font', selectedInsideChoice);
+        setInsideFontChoice(selectedInsideChoice);
+
         ctx.$('#delete-fonts').innerHTML = uploadedFonts.length
             ? uploadedFonts.map(file => `
                 <div class="mini-card font-delete-row">
@@ -222,6 +241,7 @@ export async function mount(ctx) {
             await loadFonts();
         } catch (_) {
             ctx.$('#clock-font').innerHTML = '<option>Could not load fonts</option>';
+            ctx.$('#inside-font').innerHTML = '<option>Could not load fonts</option>';
         }
     };
 
@@ -252,6 +272,7 @@ export async function mount(ctx) {
         setFontChoice(select.value);
         updatePreview();
     });
+    ctx.on('change', '#inside-font', (_, select) => setInsideFontChoice(select.value));
     ctx.on('click', '[data-delete-font]', async (_, button) => {
         const name = button.dataset.deleteFont;
         if (!confirm(`Delete ${name}?`)) return;
@@ -270,8 +291,12 @@ export async function mount(ctx) {
 
     ctx.signal.addEventListener('abort', () => {
         window.clearTimeout(brightnessTimer);
-        previewFonts.forEach(font => document.fonts.delete(font));
+        previewFonts.forEach(entry => {
+            if (entry.font) document.fonts.delete(entry.font);
+        });
         previewFonts.clear();
+        fontBlobUrls.forEach(url => URL.revokeObjectURL(url));
+        fontBlobUrls.clear();
     }, {once: true});
 
     await refresh();

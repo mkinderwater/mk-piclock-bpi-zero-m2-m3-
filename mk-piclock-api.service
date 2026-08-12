@@ -1,5 +1,5 @@
 [Unit]
-Description=mk-piclock public API and web GUI
+Description=mk-clock-adult public API and web GUI
 After=network.target mk-piclock-core.service
 Requires=mk-piclock-core.service
 
