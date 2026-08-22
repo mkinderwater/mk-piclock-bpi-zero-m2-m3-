@@ -69,11 +69,11 @@ The application installer performs the full hardware verification again and stop
 Example:
 
 ```bash
-scp mk-piclock-v1.9.17-bpi-m2-zero-r21-release.zip root@<clock-ip>:/root/
+scp mk-piclock-v1.9.18-bpi-m2-zero-r23-release.zip root@<clock-ip>:/root/
 ssh root@<clock-ip>
 cd /root
-unzip mk-piclock-v1.9.17-bpi-m2-zero-r21-release.zip
-cd mk-piclock-v1.9.17-bpi-m2-zero-r21
+unzip mk-piclock-v1.9.18-bpi-m2-zero-r23-release.zip
+cd mk-piclock-v1.9.18-bpi-m2-zero-r23
 ```
 
 ## 3. Install

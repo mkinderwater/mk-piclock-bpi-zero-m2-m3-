@@ -1,3 +1,24 @@
+# mk-piclock v1.9.18 BPI-M2 Zero R23 Release Notes
+
+## R23 Story library status fix
+
+- Story **Unplayed** count now comes from a lightweight summary scan and no longer waits for ID3/audio metadata parsing across the full library.
+- Failed summary requests show `Unavailable` instead of remaining at `Loading...`.
+- API contract is v1.28.
+
+## Story Mode library processing
+
+- Story Mode now uses persistent no-repeat play history. Random playback selects only unplayed stories; after the full library has played, the next random request automatically begins a fresh cycle.
+- Manual story playback also marks a story played. The GUI can reset play history early.
+- Story inventory and play history persist across normal upgrades.
+- Story library scanning supports up to 1024 assets.
+- Added `/opt/mk-piclock/assets/stories/upload/` for large SSH/SFTP transfers. No background watcher is used.
+- The Stories GUI provides **Scan uploads** followed by **Process N stories**.
+- Browser uploads accept up to 14 MP3s and stage them through the same import path.
+- Story processing runs one file at a time using the speech profile: 96 kbps mono, 44.1 kHz, 16 kHz low-pass.
+- Successful source uploads are removed only after validated processed output is installed. Failed uploads remain staged and are listed with individual errors.
+- The GUI shows one compact batch progress indicator regardless of library size.
+
 # mk-piclock v1.9.17 BPI-M2 Zero R21 Release Notes
 
 ## Serialized music upload and transcoding
@@ -52,7 +73,7 @@ R18 used PA21 / physical pin 38 for touch. Existing kid-clock hardware must move
 ## Release identity
 
 ```text
-Product:     1.9.17-bpi-m2-zero-r21
+Product:     1.9.18-bpi-m2-zero-r23
 HTTP API:    1.26
 Private IPC: 16
 Platform:    BPI-M2 Zero

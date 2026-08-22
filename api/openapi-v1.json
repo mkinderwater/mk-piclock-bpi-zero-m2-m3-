@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "mk-piclock API",
-    "version": "1.26",
-    "description": "Local HTTP API for mk-piclock 1.9.17-bpi-m2-zero-r21. A simple optional plaintext password can protect API routes on the trusted home network."
+    "version": "1.28",
+    "description": "Local HTTP API for mk-piclock 1.9.18-bpi-m2-zero-r23. A simple optional plaintext password can protect API routes on the trusted home network."
   },
   "servers": [
     {

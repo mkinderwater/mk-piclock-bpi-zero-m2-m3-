@@ -46,11 +46,12 @@
 #include "font_catalog.h"
 #include "ipc_protocol.h"
 #include "music_jobs.h"
+#include "story_import.h"
 #include "util.h"
 
 
 #define API_NAME "mk-piclock-api"
-#define API_VERSION "1.26"
+#define API_VERSION "1.28"
 #define PRODUCT_VERSION MP_PRODUCT_VERSION
 #define BUILD_TIMESTAMP __DATE__ " " __TIME__
 #define DEFAULT_PUBLIC_BIND "0.0.0.0"
@@ -72,6 +73,7 @@
 #define DISK_RESERVE_BYTES (64ULL * 1024ULL * 1024ULL)
 #define DEFAULT_MUSIC_QUOTA_BYTES (1024ULL * 1024ULL * 1024ULL)
 #define DEFAULT_STORY_QUOTA_BYTES (2ULL * 1024ULL * 1024ULL * 1024ULL)
+#define STORY_HISTORY_FILE "/opt/mk-piclock/config/story-history.txt"
 #define SOCKET_TIMEOUT_SEC 15
 #define MHD_THREAD_POOL_SIZE 2
 #define MHD_CONNECTION_LIMIT 12
@@ -104,6 +106,8 @@ enum route_id {
     ROUTE_FONTS_LIST,
     ROUTE_MUSIC_LIST,
     ROUTE_STORIES_LIST,
+    ROUTE_STORIES_SUMMARY,
+    ROUTE_STORY_IMPORT,
     ROUTE_MUSIC_JOBS,
     ROUTE_CLEAR_MUSIC_QUEUE,
     ROUTE_IMAGE_SOURCE,
@@ -163,6 +167,8 @@ static const struct api_route g_routes[] = {
     {"GET",  "/api/v1/assets/fonts",                    ROUTE_FONTS_LIST},
     {"GET",  "/api/v1/assets/music",                    ROUTE_MUSIC_LIST},
     {"GET",  "/api/v1/assets/stories",                  ROUTE_STORIES_LIST},
+    {"GET",  "/api/v1/assets/stories/summary",          ROUTE_STORIES_SUMMARY},
+    {"GET",  "/api/v1/assets/stories/import",           ROUTE_STORY_IMPORT},
     {"GET",  "/api/v1/assets/music/jobs",               ROUTE_MUSIC_JOBS},
     {"POST", "/api/v1/assets/music/jobs/clear",         ROUTE_CLEAR_MUSIC_QUEUE},
     {"GET",  "/api/v1/assets/images/source",            ROUTE_IMAGE_SOURCE},
@@ -1694,6 +1700,11 @@ static int notify_processed_music(const char *file, void *userdata) {
     return notify_asset(MP_IPC_ASSET_MUSIC, MP_IPC_ASSET_UPLOADED, 1, file);
 }
 
+static int notify_processed_story(const char *file, void *userdata) {
+    (void)userdata;
+    return notify_asset(MP_IPC_ASSET_STORY, MP_IPC_ASSET_UPLOADED, 1, file);
+}
+
 
 struct diagnostic_info {
     char hostname[256];
@@ -3143,18 +3154,62 @@ static enum MHD_Result serve_music_list(struct MHD_Connection *connection) {
     return queue_json_builder(connection, 200, &body);
 }
 
+static int story_history_load_api(char played[][MP_ASSET_NAME_MAX], int max_played) {
+    FILE *f = fopen(STORY_HISTORY_FILE, "r");
+    if (!f) return 0;
+    int count = 0;
+    char line[MP_ASSET_NAME_MAX + 8];
+    while (count < max_played && fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        if (!mp_asset_safe_filename(line) || !mp_asset_has_mp3_ext(line)) continue;
+        mp_safe_str(played[count++], MP_ASSET_NAME_MAX, line);
+    }
+    fclose(f);
+    return count;
+}
+
+static int story_history_contains_api(const char *file,
+                                      char played[][MP_ASSET_NAME_MAX], int played_count) {
+    for (int i = 0; i < played_count; i++) if (strcmp(file, played[i]) == 0) return 1;
+    return 0;
+}
+
+static enum MHD_Result serve_stories_summary(struct MHD_Connection *connection) {
+    char files[MP_ASSET_LIST_MAX][MP_ASSET_NAME_MAX];
+    int count = mp_asset_scan(MP_STORY_DIR, MP_ASSET_SCAN_MUSIC_MP3, files, MP_ASSET_LIST_MAX);
+    if (count < 0)
+        return queue_json(connection, 500, "{\"ok\":false,\"error\":\"story library scan failed\"}");
+    char played[MP_ASSET_LIST_MAX][MP_ASSET_NAME_MAX];
+    int history_count = story_history_load_api(played, MP_ASSET_LIST_MAX);
+    int played_count = 0;
+    for (int i = 0; i < count; i++)
+        if (story_history_contains_api(files[i], played, history_count)) played_count++;
+    char json[256];
+    snprintf(json, sizeof(json),
+             "{\"ok\":true,\"total\":%d,\"played_count\":%d,\"unplayed_count\":%d,\"history_exhausted\":%s}",
+             count, played_count, count - played_count,
+             (count > 0 && played_count >= count) ? "true" : "false");
+    return queue_json(connection, 200, json);
+}
+
 static enum MHD_Result serve_stories_list(struct MHD_Connection *connection) {
     struct mp_ipc_asset_state state;
     if (get_asset_state(&state) != 0)
         return queue_json(connection, 503, "{\"ok\":false,\"error\":\"clock core unavailable\"}");
     char files[MP_ASSET_LIST_MAX][MP_ASSET_NAME_MAX];
     int count = mp_asset_scan(MP_STORY_DIR, MP_ASSET_SCAN_MUSIC_MP3, files, MP_ASSET_LIST_MAX);
+    char played[MP_ASSET_LIST_MAX][MP_ASSET_NAME_MAX];
+    int history_count = story_history_load_api(played, MP_ASSET_LIST_MAX);
+    int played_count = 0;
+    for (int i = 0; i < count; i++)
+        if (story_history_contains_api(files[i], played, history_count)) played_count++;
     struct mp_buffer body;
     if (mp_buffer_init(&body, 4096, MAX_API_JSON_RESPONSE) != 0)
         return queue_json(connection, 500, "{\"ok\":false,\"error\":\"allocation failed\"}");
     mp_buffer_appendf(&body,
-        "{\"story_enabled\":%d,\"story_volume\":%d,\"story_message\":\"",
-        state.story_enabled, state.story_volume);
+        "{\"story_enabled\":%d,\"story_volume\":%d,\"played_count\":%d,\"unplayed_count\":%d,\"history_exhausted\":%s,\"story_message\":\"",
+        state.story_enabled, state.story_volume, played_count, count - played_count,
+        (count > 0 && played_count >= count) ? "true" : "false");
     mp_buffer_append_json_string(&body, state.story_message);
     mp_buffer_append(&body, "\",\"current\":\"");
     mp_buffer_append_json_string(&body, state.current_music);
@@ -3194,6 +3249,43 @@ static enum MHD_Result serve_stories_list(struct MHD_Connection *connection) {
             audio_info.bitrate_kbps, audio_info.vbr_mode == 1 ? "VBR" : audio_info.vbr_mode == 2 ? "ABR" : "CBR",
             audio_info.sample_rate_hz, audio_info.channels, audio_info.layer,
             (unsigned long long)audio_info.file_size_bytes);
+    }
+    mp_buffer_append(&body, "]}");
+    return queue_json_builder(connection, 200, &body);
+}
+
+static enum MHD_Result serve_story_import(struct MHD_Connection *connection) {
+    const char *scan = query_value(connection, "scan");
+    const char *start = query_value(connection, "start");
+    if (scan && strcmp(scan, "1") == 0 && mp_story_import_scan() < 0)
+        return queue_json(connection, 500, "{\"ok\":false,\"error\":\"story upload scan unavailable\"}");
+    if (start && strcmp(start, "1") == 0 && mp_story_import_trigger() < 0)
+        return queue_json(connection, 500, "{\"ok\":false,\"error\":\"story importer unavailable\"}");
+    struct mp_story_import_snapshot status;
+    memset(&status, 0, sizeof(status));
+    mp_story_import_snapshot(&status);
+    struct mp_buffer body;
+    if (mp_buffer_init(&body, 512, MAX_API_JSON_RESPONSE) != 0)
+        return queue_json(connection, 500, "{\"ok\":false,\"error\":\"allocation failed\"}");
+    mp_buffer_appendf(&body, "{\"ok\":true,\"active\":%s,\"waiting\":%u,\"processed\":%u,\"failed\":%u,\"total\":%u,\"progress\":%u,\"upload_dir\":\"",
+                      status.active ? "true" : "false", status.waiting, status.processed, status.failed,
+                      status.total, status.current_progress);
+    mp_buffer_append_json_string(&body, MP_STORY_UPLOAD_DIR);
+    mp_buffer_append(&body, "\",\"current_file\":\"");
+    mp_buffer_append_json_string(&body, status.current_file);
+    mp_buffer_append(&body, "\",\"last_error\":\"");
+    mp_buffer_append_json_string(&body, status.last_error);
+    mp_buffer_append(&body, "\",\"failures\":[");
+    int failure_count = mp_story_import_failure_count();
+    for (int i = 0; i < failure_count && !body.failed; i++) {
+        struct mp_story_import_failure failure;
+        memset(&failure, 0, sizeof(failure));
+        if (mp_story_import_failure_get((unsigned int)i, &failure) != 0) continue;
+        mp_buffer_appendf(&body, "%s{\"file\":\"", i ? "," : "");
+        mp_buffer_append_json_string(&body, failure.file);
+        mp_buffer_append(&body, "\",\"error\":\"");
+        mp_buffer_append_json_string(&body, failure.error);
+        mp_buffer_append(&body, "\"}");
     }
     mp_buffer_append(&body, "]}");
     return queue_json_builder(connection, 200, &body);
@@ -3395,42 +3487,49 @@ static enum MHD_Result upload_music(struct MHD_Connection *connection, struct re
 
 static enum MHD_Result upload_story(struct MHD_Connection *connection,
                                     struct request_context *context) {
-    if (mp_asset_ensure_dir(MP_STORY_DIR) != 0)
-        return queue_json(connection, 500, "{\"ok\":false,\"error\":\"story directory unavailable\"}");
-    if (context->upload_count != 1)
-        return queue_json(connection, 400, "{\"ok\":false,\"error\":\"upload one story MP3 at a time\"}");
+    if (mp_asset_ensure_dir(MP_STORY_UPLOAD_DIR) != 0)
+        return queue_json(connection, 500, "{\"ok\":false,\"error\":\"story upload directory unavailable\"}");
+    if (mp_music_jobs_active() > 0)
+        return queue_json(connection, 409,
+                          "{\"ok\":false,\"error\":\"wait for music processing to finish before uploading stories\"}");
+    if (context->upload_count == 0 || context->upload_count > MP_STORY_UPLOAD_MAX)
+        return queue_json(connection, 400,
+                          "{\"ok\":false,\"error\":\"upload between 1 and 14 story MP3 files at a time\"}");
 
-    struct upload_file *upload = &context->uploads[0];
-    char name[MP_ASSET_NAME_MAX];
-    mp_asset_sanitize_filename(upload->filename, name, sizeof(name), "story.mp3");
-    if (!mp_asset_safe_filename(name) || !mp_asset_has_mp3_ext(name) || upload->size == 0 ||
-        upload->size > MP_STORY_UPLOAD_MAX_BYTES || mp_asset_validate_mp3(upload->temp_path) != 0)
-        return queue_json(connection, 400, "{\"ok\":false,\"error\":\"uploaded file is not a readable MP3\"}");
-
-    char target[768];
-    int target_len = snprintf(target, sizeof(target), "%s/%.*s", MP_STORY_DIR,
-                              MP_ASSET_NAME_MAX - 1, name);
-    if (target_len <= 0 || (size_t)target_len >= sizeof(target))
-        return queue_json(connection, 400, "{\"ok\":false,\"error\":\"story filename is too long\"}");
-
-    uint64_t current = mp_asset_directory_bytes(MP_STORY_DIR, MP_ASSET_SCAN_MUSIC_MP3);
-    uint64_t replaced = 0;
-    struct stat existing;
-    if (stat(target, &existing) == 0 && S_ISREG(existing.st_mode) && existing.st_size > 0)
-        replaced = (uint64_t)existing.st_size;
-    uint64_t retained = current >= replaced ? current - replaced : 0;
-    uint64_t incoming = (uint64_t)upload->size;
-    if (incoming > g_story_quota_bytes || retained > g_story_quota_bytes - incoming)
-        return queue_json(connection, 507, "{\"ok\":false,\"error\":\"story library quota would be exceeded\"}");
-    if (!mp_asset_has_free_space(MP_STORY_DIR, incoming, g_disk_reserve_bytes))
+    char names[MP_STORY_UPLOAD_MAX][MP_ASSET_NAME_MAX];
+    uint64_t incoming_bytes = 0;
+    memset(names, 0, sizeof(names));
+    for (size_t i = 0; i < context->upload_count; i++) {
+        struct upload_file *upload = &context->uploads[i];
+        mp_asset_sanitize_filename(upload->filename, names[i], sizeof(names[i]), "story.mp3");
+        if (!mp_asset_safe_filename(names[i]) || !mp_asset_has_mp3_ext(names[i]) ||
+            upload->size == 0 || upload->size > MP_STORY_UPLOAD_MAX_BYTES ||
+            mp_asset_validate_mp3(upload->temp_path) != 0)
+            return queue_json(connection, 400,
+                              "{\"ok\":false,\"error\":\"every selected story must be a readable MP3\"}");
+        for (size_t prior = 0; prior < i; prior++)
+            if (strcmp(names[prior], names[i]) == 0)
+                return queue_json(connection, 400,
+                                  "{\"ok\":false,\"error\":\"selected stories must have unique filenames\"}");
+        if (UINT64_MAX - incoming_bytes < (uint64_t)upload->size)
+            return queue_json(connection, 400, "{\"ok\":false,\"error\":\"upload size overflow\"}");
+        incoming_bytes += (uint64_t)upload->size;
+    }
+    if (!mp_asset_has_free_space(MP_STORY_UPLOAD_DIR, incoming_bytes, g_disk_reserve_bytes))
         return queue_json(connection, 507, "{\"ok\":false,\"error\":\"insufficient storage\"}");
 
-    if (mp_asset_move_file(upload->temp_path, target) != 0)
-        return queue_json(connection, 500, "{\"ok\":false,\"error\":\"story could not be saved\"}");
-    upload->temp_path[0] = '\0';
-    (void)chmod(target, 0640);
-    return notify_or_saved_warning(connection, MP_IPC_ASSET_STORY, MP_IPC_ASSET_UPLOADED,
-                                   1, name, "{\"ok\":true,\"uploaded\":1}");
+    for (size_t i = 0; i < context->upload_count; i++) {
+        char target[768];
+        int n = snprintf(target, sizeof(target), "%s/%s", MP_STORY_UPLOAD_DIR, names[i]);
+        if (n <= 0 || (size_t)n >= sizeof(target) ||
+            mp_asset_move_file(context->uploads[i].temp_path, target) != 0)
+            return queue_json(connection, 500,
+                              "{\"ok\":false,\"error\":\"one or more stories could not be staged\"}");
+        context->uploads[i].temp_path[0] = '\0';
+    }
+    char json[160];
+    snprintf(json, sizeof(json), "{\"ok\":true,\"uploaded\":%zu}", context->upload_count);
+    return queue_json(connection, 200, json);
 }
 
 static enum MHD_Result upload_font(struct MHD_Connection *connection, struct request_context *context) {
@@ -3587,6 +3686,10 @@ static enum MHD_Result dispatch_route(struct MHD_Connection *connection,
             return serve_music_list(connection);
         case ROUTE_STORIES_LIST:
             return serve_stories_list(connection);
+        case ROUTE_STORIES_SUMMARY:
+            return serve_stories_summary(connection);
+        case ROUTE_STORY_IMPORT:
+            return serve_story_import(connection);
         case ROUTE_MUSIC_JOBS:
             return serve_music_jobs(connection);
         case ROUTE_CLEAR_MUSIC_QUEUE:
@@ -3634,6 +3737,7 @@ static enum MHD_Result dispatch_route(struct MHD_Connection *connection,
             else if (action && strcmp(action, "stop") == 0) request.action = MP_IPC_ACTION_STOP_AUDIO;
             else if (action && strcmp(action, "play-music") == 0) request.action = MP_IPC_ACTION_PLAY_MUSIC;
             else if (action && strcmp(action, "play-story") == 0) request.action = MP_IPC_ACTION_PLAY_STORY;
+            else if (action && strcmp(action, "reset-story-history") == 0) request.action = MP_IPC_ACTION_RESET_STORY_HISTORY;
             else return queue_json(connection, 400, "{\"ok\":false,\"error\":\"unknown display action\"}");
             mp_safe_str(request.file, sizeof(request.file), form_value(context, "file"));
             return call_core(connection, MP_IPC_OP_DISPLAY_ACTION, &request, sizeof(request));
@@ -4022,16 +4126,24 @@ int main(void) {
     (void)mp_asset_ensure_dir(MP_MUSIC_DIR);
     (void)mp_asset_ensure_dir(MP_MUSIC_PROCESS_DIR);
     (void)mp_asset_ensure_dir(MP_STORY_DIR);
+    (void)mp_asset_ensure_dir(MP_STORY_UPLOAD_DIR);
     (void)mp_asset_ensure_dir(MP_FONT_DIR);
     if (mp_music_jobs_start(g_music_quota_bytes, g_disk_reserve_bytes,
                             notify_processed_music, NULL) != 0) {
         fprintf(stderr, "%s: music processing worker could not start\n", API_NAME);
         return 1;
     }
+    if (mp_story_import_start(g_story_quota_bytes, g_disk_reserve_bytes,
+                              notify_processed_story, NULL) != 0) {
+        fprintf(stderr, "%s: story import worker could not start\n", API_NAME);
+        mp_music_jobs_stop();
+        return 1;
+    }
 
     int public_port = public_port_from_env();
     if (public_port < 0) {
         fprintf(stderr, "Invalid MK_PICLOCK_API_PORT\n");
+        mp_story_import_stop();
         mp_music_jobs_stop();
         return 1;
     }
@@ -4042,6 +4154,7 @@ int main(void) {
     bind_address.sin_port = htons((uint16_t)public_port);
     if (inet_pton(AF_INET, public_bind, &bind_address.sin_addr) != 1) {
         fprintf(stderr, "Invalid MK_PICLOCK_API_BIND IPv4 address: %s\n", public_bind);
+        mp_story_import_stop();
         mp_music_jobs_stop();
         return 1;
     }
@@ -4059,6 +4172,7 @@ int main(void) {
         MHD_OPTION_END);
     if (!daemon) {
         fprintf(stderr, "%s: failed to start libmicrohttpd on %s:%d\n", API_NAME, public_bind, public_port);
+        mp_story_import_stop();
         mp_music_jobs_stop();
         return 1;
     }
@@ -4071,6 +4185,7 @@ int main(void) {
         while (nanosleep(&delay, &delay) != 0 && errno == EINTR && g_running) {}
     }
     MHD_stop_daemon(daemon);
+    mp_story_import_stop();
     mp_music_jobs_stop();
     return 0;
 }

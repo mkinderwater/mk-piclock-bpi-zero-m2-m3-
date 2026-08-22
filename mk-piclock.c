@@ -35,6 +35,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -84,6 +85,7 @@
 #define CONFIG_DIR APP_ROOT "/config"
 #define CONFIG_FILE CONFIG_DIR "/clock.conf"
 #define LOG_FILE CONFIG_DIR "/event.log"
+#define STORY_HISTORY_FILE CONFIG_DIR "/story-history.txt"
 #define LOG_MAX_BYTES 65536
 #define LOG_KEEP_BYTES 32768
 #define LOG_VIEW_LINES 200
@@ -186,12 +188,13 @@
 
 #define CORE_RUNTIME_DIR "/run/mk-piclock"
 #define CORE_SOCKET_PATH CORE_RUNTIME_DIR "/core.sock"
-#define ASSET_LIST_MAX_FILES 256
+#define ASSET_LIST_MAX_FILES 1024
 #define ASSET_LIST_NAME_MAX MUSIC_FILE_MAX
 
 static volatile sig_atomic_t g_running = 1;
 static time_t g_start_time = 0;
 static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_story_history_lock = PTHREAD_MUTEX_INITIALIZER;
 static char g_footer_alarm_label[32] = "";
 static int g_footer_content_min_x = CLOCK_STATUS_TEXT_X;
 
@@ -3827,9 +3830,127 @@ static int choose_playable_uploaded_music(const char *requested, char *file, siz
     return choose_playable_library(MUSIC_DIR, requested, file, file_len, path, path_len);
 }
 
+static int story_history_load_locked(char played[][ASSET_LIST_NAME_MAX], int max_played) {
+    if (!played || max_played <= 0) return 0;
+    FILE *f = fopen(STORY_HISTORY_FILE, "r");
+    if (!f) return 0;
+    int count = 0;
+    char line[ASSET_LIST_NAME_MAX + 8];
+    while (count < max_played && fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        if (!safe_asset_filename(line) || !has_mp3_ext(line)) continue;
+        safe_str(played[count++], ASSET_LIST_NAME_MAX, line);
+    }
+    fclose(f);
+    return count;
+}
+
+static int story_history_name_in_list(const char *file,
+                                      char played[][ASSET_LIST_NAME_MAX], int played_count) {
+    if (!file || !*file) return 0;
+    for (int i = 0; i < played_count; i++) if (strcmp(file, played[i]) == 0) return 1;
+    return 0;
+}
+
+static int story_history_mark_played(const char *file) {
+    if (!safe_asset_filename(file) || !has_mp3_ext(file)) return -1;
+    pthread_mutex_lock(&g_story_history_lock);
+    char played[ASSET_LIST_MAX_FILES][ASSET_LIST_NAME_MAX];
+    int count = story_history_load_locked(played, ASSET_LIST_MAX_FILES);
+    if (story_history_name_in_list(file, played, count)) {
+        pthread_mutex_unlock(&g_story_history_lock);
+        return 0;
+    }
+    ensure_dir(CONFIG_DIR);
+    FILE *f = fopen(STORY_HISTORY_FILE, "a");
+    if (!f) { pthread_mutex_unlock(&g_story_history_lock); return -1; }
+    (void)fchmod(fileno(f), 0660);
+    int rc = fprintf(f, "%s\n", file) < 0 || fflush(f) != 0 || fsync(fileno(f)) != 0 ? -1 : 0;
+    fclose(f);
+    pthread_mutex_unlock(&g_story_history_lock);
+    return rc;
+}
+
+static int story_history_reset(void) {
+    pthread_mutex_lock(&g_story_history_lock);
+    int rc = unlink(STORY_HISTORY_FILE);
+    if (rc != 0 && errno == ENOENT) rc = 0;
+    pthread_mutex_unlock(&g_story_history_lock);
+    return rc;
+}
+
+static int story_history_forget(const char *file) {
+    if (!file || !*file) return -1;
+    pthread_mutex_lock(&g_story_history_lock);
+    char played[ASSET_LIST_MAX_FILES][ASSET_LIST_NAME_MAX];
+    int count = story_history_load_locked(played, ASSET_LIST_MAX_FILES);
+    if (!story_history_name_in_list(file, played, count)) {
+        pthread_mutex_unlock(&g_story_history_lock);
+        return 0;
+    }
+    char temp[512];
+    snprintf(temp, sizeof(temp), "%s.tmp.XXXXXX", STORY_HISTORY_FILE);
+    int fd = mkstemp(temp);
+    if (fd < 0) { pthread_mutex_unlock(&g_story_history_lock); return -1; }
+    (void)fchmod(fd, 0660);
+    FILE *f = fdopen(fd, "w");
+    int rc = f ? 0 : -1;
+    if (f) {
+        for (int i = 0; i < count; i++) {
+            if (strcmp(played[i], file) == 0) continue;
+            if (fprintf(f, "%s\n", played[i]) < 0) { rc = -1; break; }
+        }
+        if (rc == 0 && (fflush(f) != 0 || fsync(fd) != 0)) rc = -1;
+        if (fclose(f) != 0) rc = -1;
+    } else close(fd);
+    if (rc == 0 && rename(temp, STORY_HISTORY_FILE) != 0) rc = -1;
+    if (rc != 0) unlink(temp);
+    pthread_mutex_unlock(&g_story_history_lock);
+    return rc;
+}
+
+static size_t story_random_index(size_t count) {
+    if (count <= 1) return 0;
+    uint32_t value = 0;
+    uint32_t limit = UINT32_MAX - (UINT32_MAX % (uint32_t)count);
+    do {
+        ssize_t got = getrandom(&value, sizeof(value), 0);
+        if (got != (ssize_t)sizeof(value)) return (size_t)(rand() % (int)count);
+    } while (value >= limit);
+    return (size_t)(value % (uint32_t)count);
+}
+
 static int choose_playable_story(const char *requested, char *file, size_t file_len,
                                  char *path, size_t path_len) {
-    return choose_playable_library(STORY_DIR, requested, file, file_len, path, path_len);
+    if (requested && *requested)
+        return choose_playable_library(STORY_DIR, requested, file, file_len, path, path_len);
+
+    char files[ASSET_LIST_MAX_FILES][ASSET_LIST_NAME_MAX];
+    int count = scan_asset_files(STORY_DIR, ASSET_LIST_MUSIC_MP3, files, ASSET_LIST_MAX_FILES);
+    if (count <= 0) return -1;
+    char played[ASSET_LIST_MAX_FILES][ASSET_LIST_NAME_MAX];
+    pthread_mutex_lock(&g_story_history_lock);
+    int played_count = story_history_load_locked(played, ASSET_LIST_MAX_FILES);
+    pthread_mutex_unlock(&g_story_history_lock);
+    char available[ASSET_LIST_MAX_FILES][ASSET_LIST_NAME_MAX];
+    int available_count = 0;
+    for (int i = 0; i < count; i++) {
+        if (!story_history_name_in_list(files[i], played, played_count))
+            safe_str(available[available_count++], ASSET_LIST_NAME_MAX, files[i]);
+    }
+    if (available_count <= 0) {
+        if (story_history_reset() != 0) return -1;
+        for (int i = 0; i < count; i++) safe_str(available[i], ASSET_LIST_NAME_MAX, files[i]);
+        available_count = count;
+        app_log("story", "All stories played; history reset for a new random cycle");
+    }
+    int start = (int)story_random_index((size_t)available_count);
+    for (int offset = 0; offset < available_count; offset++) {
+        safe_str(file, file_len, available[(start + offset) % available_count]);
+        int n = snprintf(path, path_len, "%s/%s", STORY_DIR, file);
+        if (n > 0 && (size_t)n < path_len && access(path, R_OK) == 0 && audio_file_playable(path)) return 0;
+    }
+    return -1;
 }
 
 static int open_audio_pcm(snd_pcm_t **pcm, char *device_name, size_t device_name_len) {
@@ -4249,9 +4370,14 @@ static int audio_play_story_file(const char *story_file) {
         app_log("story", "No playable story is available");
         return -1;
     }
+    if (story_history_mark_played(safe_file) != 0) {
+        app_log("story", "Refusing playback because history could not record %s", safe_file);
+        return -1;
+    }
     refresh_story_collage();
     int result = audio_start_resolved_file(path, safe_file, volume, volume, 0, 1, 0);
     if (result == 0) app_log("story", "Story started: %s at %d%% volume", safe_file, volume);
+    else (void)story_history_forget(safe_file);
     return result;
 }
 
@@ -5175,6 +5301,11 @@ static int ipc_display_action(int client, const struct mp_ipc_display_action *re
             app_log("action", "Play story requested: %s", request->file);
             break;
         }
+        case MP_IPC_ACTION_RESET_STORY_HISTORY:
+            if (story_history_reset() != 0)
+                return ipc_send_json(client, 500, "{\"ok\":false,\"error\":\"story history could not be reset\"}");
+            app_log("story", "Story play history reset through GUI");
+            break;
         default:
             return ipc_send_json(client, 400, "{\"ok\":false,\"error\":\"unknown display action\"}");
     }
@@ -5539,6 +5670,8 @@ static int ipc_asset_event(int client, const struct mp_ipc_asset_event *event) {
             pthread_mutex_unlock(&g_state.lock);
             font_cache_reset();
             save_config();
+        } else if (event->kind == MP_IPC_ASSET_STORY) {
+            (void)story_history_forget(event->file);
         }
         app_log("assets", "Uploaded %u asset(s), first %s", event->count, event->file);
     } else if (event->action == MP_IPC_ASSET_DELETED) {
@@ -5560,6 +5693,7 @@ static int ipc_asset_event(int client, const struct mp_ipc_asset_event *event) {
             pthread_mutex_unlock(&g_state.lock);
             if (config_changed) save_config();
         } else if (event->kind == MP_IPC_ASSET_MUSIC || event->kind == MP_IPC_ASSET_STORY) {
+            if (event->kind == MP_IPC_ASSET_STORY) (void)story_history_forget(event->file);
             int stop_audio = 0;
             int config_changed = 0;
             pthread_mutex_lock(&g_state.lock);
@@ -5608,6 +5742,7 @@ static int ipc_asset_event(int client, const struct mp_ipc_asset_event *event) {
             pthread_mutex_unlock(&g_state.lock);
             save_config();
         } else if (event->kind == MP_IPC_ASSET_MUSIC || event->kind == MP_IPC_ASSET_STORY) {
+            if (event->kind == MP_IPC_ASSET_STORY) (void)story_history_reset();
             audio_stop();
             pthread_mutex_lock(&g_state.lock);
             g_state.audio_playing = 0;

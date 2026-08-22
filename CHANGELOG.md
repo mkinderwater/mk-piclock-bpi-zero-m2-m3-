@@ -1,3 +1,19 @@
+## 1.9.18 BPI-M2 Zero R23
+
+- Fixed Story **Unplayed** status remaining at `Loading...` with large libraries.
+- Added lightweight `/api/v1/assets/stories/summary` endpoint that counts story inventory/history without parsing MP3 metadata.
+- Story summary now loads independently from the full story library details.
+- Story count reports `Unavailable` on an API failure rather than remaining indefinitely in a loading state.
+- API contract advanced to v1.28.
+
+## 1.9.18 BPI-M2 Zero R22
+
+- Added scalable Story Mode bulk processing and SSH/SFTP staging.
+- Added persistent random-without-replacement story history with automatic cycle reset.
+- Added explicit Scan uploads / Process N stories GUI workflow and failure reporting.
+- Increased story-capable asset inventory limit to 1024.
+- Preserved story inventory, staged uploads, history, and clock configuration across normal upgrades.
+
 # Changelog
 
 ## 1.9.17 BPI-M2 Zero R21
@@ -774,7 +790,7 @@ The following work was completed throughout earlier v1.6 releases. Some intermed
 
 | Product | HTTP API | Private IPC | Notes |
 | --- | ---: | ---: | --- |
-| 1.9.17-bpi-m2-zero-r21 | 1.26 | 16 | Removed unused shared `$$` GUI query helper |
+| 1.9.18-bpi-m2-zero-r23 | 1.26 | 16 | Removed unused shared `$$` GUI query helper |
 | 1.9.16-bpi-m2-zero-r17 | 1.26 | 16 | Network diagnostics during Story Mode and audio playback |
 | 1.9.15-bpi-m2-zero-r16 | 1.26 | 16 | Immediate OLED alarm-footer refresh after alarm changes |
 | 1.9.5 | 1.26 | 16 | Fixed-position clock and RAW8 image release |

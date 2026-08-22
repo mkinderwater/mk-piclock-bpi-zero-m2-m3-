@@ -8,7 +8,7 @@
  *   PA0 = 0, PA2 = 2, PA7 = 7, PA8 = 8, PA9 = 9, PA17 = 17.
  */
 #define MP_PLATFORM_PROFILE "BPI-M2 Zero"
-#define MP_PRODUCT_VERSION "1.9.17-bpi-m2-zero-r21"
+#define MP_PRODUCT_VERSION "1.9.18-bpi-m2-zero-r23"
 
 #define MP_OLED_SPI_DEV "/dev/spidev0.0"
 #define MP_GPIO_CHIP "/dev/gpiochip0"

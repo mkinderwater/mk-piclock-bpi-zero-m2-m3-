@@ -6,7 +6,7 @@
 /* Private same-host protocol. Integer fields use native byte order because both
  * endpoints run on the same Linux device and are built from this header. */
 #define MP_IPC_MAGIC 0x4D4B5043u /* MKPC */
-#define MP_IPC_VERSION 16u
+#define MP_IPC_VERSION 17u
 #define MP_IPC_MAX_PAYLOAD (128u * 1024u)
 #define MP_IPC_MAX_PACKET (sizeof(struct mp_ipc_request_header) + MP_IPC_MAX_PAYLOAD)
 
@@ -64,7 +64,8 @@ enum mp_ipc_display_action_code {
     MP_IPC_ACTION_CLEAR = 2,
     MP_IPC_ACTION_STOP_AUDIO = 3,
     MP_IPC_ACTION_PLAY_MUSIC = 4,
-    MP_IPC_ACTION_PLAY_STORY = 5
+    MP_IPC_ACTION_PLAY_STORY = 5,
+    MP_IPC_ACTION_RESET_STORY_HISTORY = 6
 };
 
 enum mp_ipc_asset_kind {

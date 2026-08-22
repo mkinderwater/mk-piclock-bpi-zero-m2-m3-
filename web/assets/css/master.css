@@ -501,3 +501,13 @@ details.card > summary::marker,
     .media-library-card { grid-template-columns: 1fr; }
     .media-library-actions { justify-content: flex-start; }
 }
+
+/* Shared audio processing card treatment for Story Mode bulk imports. */
+.stories-module .music-job { display:block; }
+.stories-module .job-head { display:flex; justify-content:space-between; align-items:baseline; gap:12px; margin-bottom:6px; }
+.stories-module .job-head strong { overflow-wrap:anywhere; }
+.stories-module .job-state { flex:0 0 auto; font-size:11px; font-weight:800; text-transform:uppercase; letter-spacing:.04em; }
+.stories-module .music-job progress { width:100%; height:12px; margin-top:9px; }
+.stories-module .music-job.complete .job-state { color:#1b6e43; }
+.stories-module .music-job.failed .job-state, .stories-module .job-error { color:#9e2f2f; }
+.stories-module .music-job.processing .job-state { color:#245f92; }

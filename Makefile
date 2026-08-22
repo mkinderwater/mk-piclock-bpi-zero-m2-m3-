@@ -26,8 +26,8 @@ build: mk-piclock-core mk-piclock-api
 mk-piclock-core: mk-piclock.c led_control.c font_catalog.c util.c hardware_profile.h ipc_protocol.h asset_format.h led_control.h font_catalog.h util.h
 	$(CC) $(CORE_CPPFLAGS) $(CORE_CFLAGS) mk-piclock.c led_control.c font_catalog.c util.c $(LDFLAGS) $(CORE_LIBS) -o $@
 
-mk-piclock-api: mk-piclock-api.c asset_store.c music_jobs.c font_catalog.c util.c hardware_profile.h ipc_protocol.h asset_format.h asset_store.h music_jobs.h font_catalog.h util.h
-	$(CC) $(API_CPPFLAGS) $(API_CFLAGS) mk-piclock-api.c asset_store.c music_jobs.c font_catalog.c util.c $(LDFLAGS) $(API_LIBS) -o $@
+mk-piclock-api: mk-piclock-api.c asset_store.c music_jobs.c story_import.c font_catalog.c util.c hardware_profile.h ipc_protocol.h asset_format.h asset_store.h music_jobs.h story_import.h font_catalog.h util.h
+	$(CC) $(API_CPPFLAGS) $(API_CFLAGS) mk-piclock-api.c asset_store.c music_jobs.c story_import.c font_catalog.c util.c $(LDFLAGS) $(API_LIBS) -o $@
 
 require-root:
 	@if [ "$$(id -u)" -ne 0 ]; then echo "ERROR: this target must be run as root."; exit 1; fi
@@ -37,7 +37,7 @@ check-hardware: require-root
 
 validate-release:
 	@test -s VERSION || { echo "ERROR: VERSION is missing or empty"; exit 1; }
-	@grep -q 'MP_PRODUCT_VERSION "1.9.17-bpi-m2-zero-r21"' hardware_profile.h || { echo "ERROR: hardware profile release identity is stale"; exit 1; }
+	@grep -q 'MP_PRODUCT_VERSION "1.9.18-bpi-m2-zero-r23"' hardware_profile.h || { echo "ERROR: hardware profile release identity is stale"; exit 1; }
 	@grep -q 'MP_GPIO_TOUCH 17' hardware_profile.h || { echo "ERROR: touch input is not PA17"; exit 1; }
 	@grep -q 'EXPECTED_VERSION=1.0.4-preview36' hardware/verify-bpi-hardware.sh && grep -q 'EXPECTED_KERNEL=6.12.101+deb13-armmp' hardware/verify-bpi-hardware.sh || { echo "ERROR: base image contract is stale"; exit 1; }
 	@test ! -e hardware/max98357a-bpi-m2-zero.dts || { echo "ERROR: application-owned MAX98357A overlay must not ship"; exit 1; }
@@ -64,10 +64,12 @@ deploy: require-root all
 		/opt/mk-piclock/assets/music \
 		/opt/mk-piclock/assets/music/.processing \
 		/opt/mk-piclock/assets/stories \
+		/opt/mk-piclock/assets/stories/upload \
 		/opt/mk-piclock/assets/fonts \
 		/opt/mk-piclock/config
 	chown -R mk-piclock-api:mk-piclock /opt/mk-piclock/assets
 	chmod -R u=rwX,g=rX,o= /opt/mk-piclock/assets
+	chmod 0770 /opt/mk-piclock/assets/stories/upload
 	chown -R mk-piclock-core:mk-piclock /opt/mk-piclock/config
 	chmod -R u=rwX,g=rwX,o= /opt/mk-piclock/config
 	install -m 0755 mk-piclock-core /opt/mk-piclock/mk-piclock-core
@@ -86,7 +88,7 @@ deploy: require-root all
 	systemctl daemon-reload
 	systemctl enable mk-piclock-core.service mk-piclock-api.service
 	systemctl restart mk-piclock-core.service mk-piclock-api.service
-	printf '%s\n' 'PRODUCT=mk-piclock' 'VERSION=1.9.17-bpi-m2-zero-r21' 'BASE_IMAGE=bpi-zero-clock' 'BASE_IMAGE_VERSION=1.0.4-preview36' 'KERNEL_ABI=6.12.101+deb13-armmp' > /etc/mk-piclock-release
+	printf '%s\n' 'PRODUCT=mk-piclock' 'VERSION=1.9.18-bpi-m2-zero-r23' 'BASE_IMAGE=bpi-zero-clock' 'BASE_IMAGE_VERSION=1.0.4-preview36' 'KERNEL_ABI=6.12.101+deb13-armmp' > /etc/mk-piclock-release
 	@echo "Installed mk-piclock on the validated bpi-zero-clock image."
 	@echo "Base-image boot configuration and Device Tree are unchanged."
 

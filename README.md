@@ -4,7 +4,7 @@ mk-piclock is a native C bedside alarm clock for the Banana Pi M2 Zero running t
 
 The project was created for my daughter Rylie. It is designed to behave like a simple bedside appliance, not a general-purpose computer.
 
-## What's new in v1.9.17-bpi-m2-zero-r21
+## What's new in v1.9.18-bpi-m2-zero-r23
 
 - Removed the unused `$$` multi-element query helper from the shared GUI module context. None of the 11 modules used it, so this is a dead-code cleanup with no behaviour change.
 - Allowed the eight-second touch hold to open OLED network diagnostics while music or a story is playing.
@@ -13,7 +13,7 @@ The project was created for my daughter Rylie. It is designed to behave like a s
 - Retained the v1.9.15 immediate alarm-footer refresh, R15 message layout, R14 alarm replay protection, and R13 flicker-free OLED updates.
 - Retained automatic MAX98357A ALSA discovery and mono-to-dual-mono decoding while moving PA1 SD/EN control, the 5 ms enable delay, and `mclk-fs = 256` into the validated base image.
 - Moved the BPI hardware contract to `bpi-zero-clock 1.0.4-preview36`; the application no longer installs a Device Tree overlay.
-- Advanced startup, API, diagnostics, logs, and browser cache identity to `1.9.17-bpi-m2-zero-r21`.
+- Advanced startup, API, diagnostics, logs, and browser cache identity to `1.9.18-bpi-m2-zero-r23`.
 
 ## Preferred hardware platform
 
@@ -546,7 +546,7 @@ sudo journalctl -f \
 ## Versions
 
 ```text
-Product:     1.9.17-bpi-m2-zero-r21
+Product:     1.9.18-bpi-m2-zero-r23
 HTTP API:    1.26
 Private IPC: 16
 ```

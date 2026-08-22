@@ -1,4 +1,4 @@
-import {audioTrackFacts, formatAudioBytes} from '/assets/js/audio-library.js?v=1.9.17-bpi-m2-zero-r21';
+import {audioTrackFacts, formatAudioBytes} from '/assets/js/audio-library.js?v=1.9.18-bpi-m2-zero-r23';
 
 const MAX_MUSIC_UPLOAD_FILES = 14;
 
