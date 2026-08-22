@@ -71,7 +71,7 @@ POST /api/v1/assets/music/delete
 POST /api/v1/assets/music/delete-all
 ```
 
-MP3 upload settings include bitrate, sample rate, and low-pass frequency. One request may include 1 to 32 MP3 files. The full selection is validated and queued as one batch, and uploads are refused while any job is queued or processing. `POST /api/v1/assets/music/jobs/clear` removes waiting jobs but does not interrupt the active transcoder.
+MP3 upload settings include bitrate, sample rate, and low-pass frequency. One request may include 1 to 14 MP3 files. Only one music upload may be received at a time; a competing request is rejected before its body is staged. The complete batch is received first, then queued and transcoded one song at a time. New uploads remain blocked while any job is queued or processing. `POST /api/v1/assets/music/jobs/clear` removes waiting jobs but does not interrupt the active transcoder.
 
 ## Display and messages
 

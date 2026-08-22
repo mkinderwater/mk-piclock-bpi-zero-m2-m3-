@@ -1,4 +1,25 @@
-## v1.9.17-bpi-m2-zero-r18 - 2026-08-04
+# Changelog
+
+## 1.9.17 BPI-M2 Zero R21
+
+- Kept the 14-song maximum upload batch and reduced the internal music job table to 14 slots.
+- Added a music-upload admission gate so only one batch can be received at a time.
+- Rejects a competing music upload before its body is written to temporary storage.
+- Starts transcoding only after the full batch is staged, then processes one song at a time.
+- Blocks new music uploads until all queued/processing songs finish.
+- Retained all R19 base-image, hardware, touch, OLED, RGB LED, audio and feature behavior.
+
+## 1.9.17 BPI-M2 Zero R19
+
+- Migrated the kid clock to `bpi-zero-clock 1.0.4-preview36` with kernel `6.12.101+deb13-armmp`.
+- Removed the application-owned MAX98357A Device Tree overlay and all active manual overlay installation steps.
+- Added exact base-image hardware verification before build/deploy.
+- Moved TTP223B touch input from PA21 / physical pin 38 to the image-defined PA17 / physical pin 37; pin 38 is free.
+- Kept TTP223B VCC on physical pin 17 and GND on physical pin 39.
+- Preserved OLED, RGB LED, alarms, music, stories, messages, images, fonts, API and GUI behavior from R18.
+- Added a root installer that installs only missing build/runtime packages and leaves the base-image boot/DTB/audio configuration unchanged.
+
+## v1.9.17-bpi-m2-zero-r19 - 2026-08-04
 
 ### Web module context cleanup
 
@@ -753,7 +774,7 @@ The following work was completed throughout earlier v1.6 releases. Some intermed
 
 | Product | HTTP API | Private IPC | Notes |
 | --- | ---: | ---: | --- |
-| 1.9.17-bpi-m2-zero-r18 | 1.26 | 16 | Removed unused shared `$$` GUI query helper |
+| 1.9.17-bpi-m2-zero-r21 | 1.26 | 16 | Removed unused shared `$$` GUI query helper |
 | 1.9.16-bpi-m2-zero-r17 | 1.26 | 16 | Network diagnostics during Story Mode and audio playback |
 | 1.9.15-bpi-m2-zero-r16 | 1.26 | 16 | Immediate OLED alarm-footer refresh after alarm changes |
 | 1.9.5 | 1.26 | 16 | Fixed-position clock and RAW8 image release |

@@ -1,17 +1,18 @@
-import {audioTrackFacts, formatAudioBytes} from '/assets/js/audio-library.js?v=mk-clock-adult-2.3.22-bpi-m2-zero-r1';
+import {audioTrackFacts, formatAudioBytes} from '/assets/js/audio-library.js?v=1.9.17-bpi-m2-zero-r21';
+
+const MAX_MUSIC_UPLOAD_FILES = 14;
 
 export async function mount(ctx) {
     const renderStatus = status => {
         if (!status) return;
-        const localMetadata = [status.audio_title, status.audio_artist].filter(Boolean).join(' - ');
-        const bluetoothMetadata = [status.bluetooth_audio_title, status.bluetooth_audio_artist].filter(Boolean).join(' - ');
-        const playing = Boolean(status.audio_playing || status.bluetooth_audio_playing);
-        ctx.setText('#music-status', playing ? 'Playing' : 'None');
-        ctx.setText('#music-current', status.audio_playing
-            ? (localMetadata || status.audio_file || 'Music')
-            : (bluetoothMetadata || (status.bluetooth_audio_playing ? 'Bluetooth audio' : 'None')));
+        ctx.setText('#music-status', status.audio_playing ? 'Playing' : 'None');
+        const metadata = [status.audio_title, status.audio_artist].filter(Boolean).join(' - ');
+        ctx.setText('#music-current', metadata || status.audio_file || 'None');
         ctx.setValue('#global-volume', status.global_volume ?? 80);
         ctx.setText('#global-volume-value', `${status.global_volume ?? 80}%`);
+        const metadataToggle = ctx.$('#show-song-metadata');
+        if (metadataToggle) metadataToggle.checked = !!status.show_song_metadata;
+        ctx.setValue('#show-song-metadata-value', status.show_song_metadata ? 1 : 0);
     };
 
     const refreshLibrary = async () => {
@@ -143,8 +144,8 @@ export async function mount(ctx) {
             ctx.notice('Select one or more MP3 files.', 'warn', 3000);
             return;
         }
-        if (files.files.length > 32) {
-            ctx.notice('Select 32 MP3 files or fewer.', 'warn', 3000);
+        if (files.files.length > MAX_MUSIC_UPLOAD_FILES) {
+            ctx.notice(`Select ${MAX_MUSIC_UPLOAD_FILES} MP3 files or fewer.`, 'warn', 3000);
             return;
         }
         try {
@@ -241,6 +242,10 @@ export async function mount(ctx) {
 
     ctx.on('input', '#global-volume', (_, slider) => {
         ctx.setText('#global-volume-value', `${slider.value}%`);
+    });
+
+    ctx.on('change', '#show-song-metadata', (_, checkbox) => {
+        ctx.setValue('#show-song-metadata-value', checkbox.checked ? 1 : 0);
     });
 
     const refresh = async () => {

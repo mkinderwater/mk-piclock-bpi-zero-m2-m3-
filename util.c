@@ -22,6 +22,36 @@ void mp_safe_str(char *dst, size_t dst_len, const char *src) {
     dst[i] = '\0';
 }
 
+int mp_write_full(int fd, const void *buf, size_t len) {
+    const unsigned char *p = buf;
+    while (len > 0) {
+        ssize_t n = write(fd, p, len);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        p += (size_t)n;
+        len -= (size_t)n;
+    }
+    return 0;
+}
+
+int mp_read_full(int fd, void *buf, size_t len) {
+    unsigned char *p = buf;
+    while (len > 0) {
+        ssize_t n = read(fd, p, len);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        p += (size_t)n;
+        len -= (size_t)n;
+    }
+    return 0;
+}
+
 int mp_send_packet(int fd, const void *header, size_t header_len, const void *payload, size_t payload_len) {
     struct iovec iov[2] = {
         {.iov_base = (void *)header, .iov_len = header_len},

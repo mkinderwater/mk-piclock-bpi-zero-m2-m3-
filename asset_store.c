@@ -1,12 +1,12 @@
 #define _GNU_SOURCE
 #include "asset_store.h"
-#include "io_helpers.h"
 #include "util.h"
 
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <png.h>
 #include <mpg123.h>
 #include <lame/lame.h>
 #include <pthread.h>
@@ -43,6 +43,8 @@ static int has_ext(const char *name, const char *ext) {
     return dot && strcasecmp(dot, ext) == 0;
 }
 
+int mp_asset_has_png_ext(const char *name) { return has_ext(name, ".png"); }
+int mp_asset_has_raw_ext(const char *name) { return has_ext(name, ".raw"); }
 int mp_asset_has_mp3_ext(const char *name) { return has_ext(name, ".mp3"); }
 int mp_asset_has_font_ext(const char *name) {
     return has_ext(name, ".ttf") || has_ext(name, ".otf");
@@ -55,6 +57,10 @@ int mp_asset_safe_filename(const char *name) {
         if (!(isalnum(*p) || *p == '.' || *p == '_' || *p == '-')) return 0;
     }
     return 1;
+}
+
+int mp_asset_safe_image_filename(const char *name) {
+    return mp_asset_safe_filename(name) && mp_asset_has_raw_ext(name);
 }
 
 void mp_asset_sanitize_filename(const char *input, char *output, size_t output_len, const char *fallback) {
@@ -74,12 +80,61 @@ void mp_asset_sanitize_filename(const char *input, char *output, size_t output_l
         mp_safe_str(output, output_len, fallback);
 }
 
+void mp_asset_make_raw_image_name(const char *upload_name, char *output, size_t output_len) {
+    char clean[MP_ASSET_NAME_MAX];
+    mp_asset_sanitize_filename(upload_name, clean, sizeof(clean), "image.png");
+    char *dot = strrchr(clean, '.');
+    if (dot) *dot = '\0';
+    if (!clean[0]) mp_safe_str(clean, sizeof(clean), "image");
+    size_t max_base = output_len > 5 ? output_len - 5 : 0;
+    if (strlen(clean) > max_base) clean[max_base] = '\0';
+    snprintf(output, output_len, "%s.raw", clean);
+}
+
+void mp_asset_image_title(const char *file, char *output, size_t output_len) {
+    if (!output || output_len == 0) return;
+    output[0] = '\0';
+    char tmp[MP_ASSET_NAME_MAX];
+    mp_safe_str(tmp, sizeof(tmp), file && *file ? file : "Image");
+    char *dot = strrchr(tmp, '.');
+    if (dot) *dot = '\0';
+    size_t j = 0;
+    int cap_next = 1;
+    for (char *p = tmp; *p && j + 1 < output_len; p++) {
+        char ch = *p;
+        if (ch == '_' || ch == '-') {
+            if (j > 0 && output[j - 1] != ' ') output[j++] = ' ';
+            cap_next = 1;
+            continue;
+        }
+        if (cap_next && ch >= 'a' && ch <= 'z') ch = (char)(ch - 'a' + 'A');
+        output[j++] = ch;
+        cap_next = 0;
+    }
+    while (j > 0 && output[j - 1] == ' ') j--;
+    output[j] = '\0';
+    if (!output[0]) mp_safe_str(output, output_len, "Image");
+}
+
+int mp_asset_image_source_path(const char *raw_file, int bedtime, char *output, size_t output_len) {
+    if (!output || output_len == 0 || !mp_asset_safe_image_filename(raw_file)) return -1;
+    char png[MP_ASSET_NAME_MAX];
+    mp_safe_str(png, sizeof(png), raw_file);
+    char *dot = strrchr(png, '.');
+    if (!dot) return -1;
+    mp_safe_str(dot, (size_t)(png + sizeof(png) - dot), ".png");
+    int n = snprintf(output, output_len, "%s/%s", bedtime ? MP_BEDTIME_IMAGE_DIR : MP_IMAGE_DIR, png);
+    return n > 0 && (size_t)n < output_len ? 0 : -1;
+}
+
 static int asset_matches(const char *dir, const char *name, int kind) {
     if (!mp_asset_safe_filename(name)) return 0;
     char path[768];
     snprintf(path, sizeof(path), "%s/%s", dir, name);
     struct stat st;
     if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return 0;
+    if (kind == MP_ASSET_SCAN_IMAGE_RAW)
+        return mp_asset_safe_image_filename(name) && MP_IMAGE_RAW_SIZE_VALID(st.st_size);
     if (kind == MP_ASSET_SCAN_MUSIC_MP3) return mp_asset_has_mp3_ext(name);
     if (kind == MP_ASSET_SCAN_FONT) return mp_asset_has_font_ext(name);
     return 0;
@@ -104,6 +159,20 @@ int mp_asset_scan(const char *dir, int kind, char files[][MP_ASSET_NAME_MAX], in
     return count;
 }
 
+static int fsync_parent_dir(const char *path) {
+    char parent[768];
+    mp_safe_str(parent, sizeof(parent), path);
+    char *slash = strrchr(parent, '/');
+    if (!slash) return -1;
+    if (slash == parent) slash[1] = '\0';
+    else *slash = '\0';
+    int fd = open(parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    int rc = fsync(fd);
+    close(fd);
+    return rc;
+}
+
 static int atomic_copy_file(const char *source, const char *target, mode_t mode) {
     int in = open(source, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (in < 0) return -1;
@@ -125,7 +194,23 @@ static int atomic_copy_file(const char *source, const char *target, mode_t mode)
     if (close(out) != 0) rc = -1;
     close(in);
     if (rc == 0 && rename(temp, target) != 0) rc = -1;
-    if (rc == 0) (void)mp_fsync_parent_directory(target);
+    if (rc == 0) (void)fsync_parent_dir(target);
+    if (rc != 0) unlink(temp);
+    return rc;
+}
+
+static int atomic_write_file(const char *target, const void *data, size_t length, mode_t mode) {
+    char temp[800];
+    int n = snprintf(temp, sizeof(temp), "%s.tmp.XXXXXX", target);
+    if (n <= 0 || (size_t)n >= sizeof(temp)) return -1;
+    int fd = mkstemp(temp);
+    if (fd < 0) return -1;
+    (void)fchmod(fd, mode);
+    int rc = mp_write_full(fd, data, length);
+    if (rc == 0 && fsync(fd) != 0) rc = -1;
+    if (close(fd) != 0) rc = -1;
+    if (rc == 0 && rename(temp, target) != 0) rc = -1;
+    if (rc == 0) (void)fsync_parent_dir(target);
     if (rc != 0) unlink(temp);
     return rc;
 }
@@ -133,6 +218,151 @@ static int atomic_copy_file(const char *source, const char *target, mode_t mode)
 int mp_asset_move_file(const char *source, const char *target) {
     if (atomic_copy_file(source, target, 0640) != 0) return -1;
     return unlink(source) == 0 || errno == ENOENT ? 0 : -1;
+}
+
+static unsigned char rgba_luma_at(const unsigned char *rgba, size_t stride,
+                                  int width, int height, int x, int y) {
+    if (x < 0) x = 0;
+    else if (x >= width) x = width - 1;
+    if (y < 0) y = 0;
+    else if (y >= height) y = height - 1;
+
+    const unsigned char *px = rgba + (size_t)y * stride + (size_t)x * 4;
+    int a = px[3];
+    int r = (px[0] * a + 127) / 255;
+    int g = (px[1] * a + 127) / 255;
+    int b = (px[2] * a + 127) / 255;
+    return (unsigned char)((r * 77 + g * 150 + b * 29 + 128) >> 8);
+}
+
+static unsigned char rgba_luma_bilinear(const unsigned char *rgba, size_t stride,
+                                        int width, int height,
+                                        int crop_x, int crop_y,
+                                        int crop_width, int crop_height,
+                                        int dx, int dy) {
+    int64_t fx = ((int64_t)(2 * dx + 1) * crop_width * 65536) /
+                 (2 * MP_IMAGE_WIDTH) - 32768;
+    int64_t fy = ((int64_t)(2 * dy + 1) * crop_height * 65536) /
+                 (2 * MP_IMAGE_HEIGHT) - 32768;
+    if (fx < 0) fx = 0;
+    if (fy < 0) fy = 0;
+    int64_t max_x_fp = (int64_t)(crop_width - 1) << 16;
+    int64_t max_y_fp = (int64_t)(crop_height - 1) << 16;
+    if (fx > max_x_fp) fx = max_x_fp;
+    if (fy > max_y_fp) fy = max_y_fp;
+
+    int x0 = crop_x + (int)(fx >> 16);
+    int y0 = crop_y + (int)(fy >> 16);
+    int x1 = x0 + 1;
+    int y1 = y0 + 1;
+    if (x1 >= crop_x + crop_width) x1 = crop_x + crop_width - 1;
+    if (y1 >= crop_y + crop_height) y1 = crop_y + crop_height - 1;
+    int wx = (int)(fx & 0xFFFF);
+    int wy = (int)(fy & 0xFFFF);
+
+    int p00 = rgba_luma_at(rgba, stride, width, height, x0, y0);
+    int p10 = rgba_luma_at(rgba, stride, width, height, x1, y0);
+    int p01 = rgba_luma_at(rgba, stride, width, height, x0, y1);
+    int p11 = rgba_luma_at(rgba, stride, width, height, x1, y1);
+    int top = p00 * (65536 - wx) + p10 * wx;
+    int bottom = p01 * (65536 - wx) + p11 * wx;
+    int64_t value = (int64_t)top * (65536 - wy) + (int64_t)bottom * wy;
+    return (unsigned char)((value + (1LL << 31)) >> 32);
+}
+
+static int convert_png_to_raw(const char *png_path, const char *raw_path) {
+    png_image image;
+    memset(&image, 0, sizeof(image));
+    image.version = PNG_IMAGE_VERSION;
+    if (!png_image_begin_read_from_file(&image, png_path)) return -1;
+    if (image.width == 0 || image.height == 0 || image.width > MP_PNG_MAX_WIDTH ||
+        image.height > MP_PNG_MAX_HEIGHT ||
+        (uint64_t)image.width * (uint64_t)image.height > MP_PNG_MAX_PIXELS) {
+        png_image_free(&image);
+        return -1;
+    }
+    image.format = PNG_FORMAT_RGBA;
+    size_t stride = PNG_IMAGE_ROW_STRIDE(image);
+    size_t size = PNG_IMAGE_SIZE(image);
+    unsigned char *rgba = malloc(size);
+    if (!rgba) { png_image_free(&image); return -1; }
+    if (!png_image_finish_read(&image, NULL, rgba, 0, NULL)) {
+        free(rgba);
+        png_image_free(&image);
+        return -1;
+    }
+
+    int src_w = (int)image.width;
+    int src_h = (int)image.height;
+    int crop_width = src_w;
+    int crop_height = src_h;
+
+    /* Fill the retained 2:1 source without distortion. Wide uploads crop at
+       the sides; tall or square uploads crop equally at the top and bottom. */
+    if ((long long)src_w * MP_IMAGE_HEIGHT >
+        (long long)src_h * MP_IMAGE_WIDTH) {
+        crop_width = (src_h * MP_IMAGE_WIDTH) / MP_IMAGE_HEIGHT;
+    } else if ((long long)src_w * MP_IMAGE_HEIGHT <
+               (long long)src_h * MP_IMAGE_WIDTH) {
+        crop_height = (src_w * MP_IMAGE_HEIGHT) / MP_IMAGE_WIDTH;
+    }
+    if (crop_width < 1) crop_width = 1;
+    if (crop_height < 1) crop_height = 1;
+    int crop_x = (src_w - crop_width) / 2;
+    int crop_y = (src_h - crop_height) / 2;
+    unsigned char raw[MP_IMAGE_RAW_BYTES];
+
+    for (int y = 0; y < MP_IMAGE_HEIGHT; y++) {
+        for (int x = 0; x < MP_IMAGE_WIDTH; x++) {
+            if (crop_width >= MP_IMAGE_WIDTH && crop_height >= MP_IMAGE_HEIGHT) {
+                int sx0 = crop_x + (x * crop_width) / MP_IMAGE_WIDTH;
+                int sx1 = crop_x + ((x + 1) * crop_width) / MP_IMAGE_WIDTH;
+                int sy0 = crop_y + (y * crop_height) / MP_IMAGE_HEIGHT;
+                int sy1 = crop_y + ((y + 1) * crop_height) / MP_IMAGE_HEIGHT;
+                if (sx1 <= sx0) sx1 = sx0 + 1;
+                if (sy1 <= sy0) sy1 = sy0 + 1;
+                if (sx1 > crop_x + crop_width) sx1 = crop_x + crop_width;
+                if (sy1 > crop_y + crop_height) sy1 = crop_y + crop_height;
+
+                uint64_t sum = 0;
+                uint64_t count = 0;
+                for (int sy = sy0; sy < sy1; sy++) {
+                    for (int sx = sx0; sx < sx1; sx++) {
+                        sum += rgba_luma_at(rgba, stride, src_w, src_h, sx, sy);
+                        count++;
+                    }
+                }
+                raw[y * MP_IMAGE_WIDTH + x] = count
+                    ? (unsigned char)((sum + count / 2) / count) : 0;
+            } else {
+                raw[y * MP_IMAGE_WIDTH + x] = rgba_luma_bilinear(
+                    rgba, stride, src_w, src_h, crop_x, crop_y,
+                    crop_width, crop_height, x, y);
+            }
+        }
+    }
+
+    free(rgba);
+    png_image_free(&image);
+    return atomic_write_file(raw_path, raw, sizeof(raw), 0640);
+}
+
+int mp_asset_save_image_png(const char *png_path, const char *upload_name, int bedtime, char *raw_name, size_t raw_name_len) {
+    if (!png_path || !raw_name || raw_name_len == 0) return -1;
+    mp_asset_make_raw_image_name(upload_name, raw_name, raw_name_len);
+    if (!mp_asset_safe_image_filename(raw_name)) return -1;
+    const char *dir = bedtime ? MP_BEDTIME_IMAGE_DIR : MP_IMAGE_DIR;
+    if (mp_asset_ensure_dir(dir) != 0) return -1;
+    char raw_path[768];
+    snprintf(raw_path, sizeof(raw_path), "%s/%s", dir, raw_name);
+    if (convert_png_to_raw(png_path, raw_path) != 0) return -1;
+    char source_path[768];
+    if (mp_asset_image_source_path(raw_name, bedtime, source_path, sizeof(source_path)) != 0 ||
+        atomic_copy_file(png_path, source_path, 0640) != 0) {
+        unlink(raw_path);
+        return -1;
+    }
+    return 0;
 }
 
 int mp_asset_validate_font(const char *path) {
@@ -470,16 +700,30 @@ int mp_asset_delete_file(const char *dir, const char *file) {
     return unlink(path) == 0 || errno == ENOENT ? 0 : -1;
 }
 
-
-int mp_asset_delete_music(void) {
-    DIR *d = opendir(MP_MUSIC_DIR);
+static int delete_matching(const char *dir, int images, int music) {
+    DIR *d = opendir(dir);
     if (!d) return 0;
     int count = 0;
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
-        if (!mp_asset_safe_filename(de->d_name) || !mp_asset_has_mp3_ext(de->d_name)) continue;
-        if (mp_asset_delete_file(MP_MUSIC_DIR, de->d_name) == 0) count++;
+        if (!mp_asset_safe_filename(de->d_name)) continue;
+        int match = images ? (mp_asset_has_raw_ext(de->d_name) || mp_asset_has_png_ext(de->d_name))
+                          : (music && mp_asset_has_mp3_ext(de->d_name));
+        if (!match) continue;
+        if (mp_asset_delete_file(dir, de->d_name) == 0) count++;
     }
     closedir(d);
     return count;
+}
+
+int mp_asset_delete_images(int bedtime) {
+    return delete_matching(bedtime ? MP_BEDTIME_IMAGE_DIR : MP_IMAGE_DIR, 1, 0);
+}
+
+int mp_asset_delete_music(void) {
+    return delete_matching(MP_MUSIC_DIR, 0, 1);
+}
+
+int mp_asset_delete_stories(void) {
+    return delete_matching(MP_STORY_DIR, 0, 1);
 }

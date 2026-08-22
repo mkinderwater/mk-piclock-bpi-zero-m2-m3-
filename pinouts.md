@@ -1,6 +1,6 @@
-# mk-piclock v1.9.17 BPI-M2 Zero R18 Pinouts
+# mk-piclock v1.9.17 BPI-M2 Zero R19 Pinouts
 
-This document covers the Banana Pi M2 Zero 40-pin header used by the BPI release.
+This document covers the Banana Pi M2 Zero 40-pin header used by R19 with `bpi-zero-clock 1.0.4-preview36` and kernel `6.12.101+deb13-armmp`. Touch is PA17 / physical pin 37; PA21 / physical pin 38 is free.
 
 The application uses `/dev/gpiochip0` line offsets, not Raspberry Pi BCM numbers. Physical pin numbers refer to the BPI-M2 Zero CON2 header.
 
@@ -23,7 +23,7 @@ The application uses `/dev/gpiochip0` line offsets, not Raspberry Pi BCM numbers
 | MAX98357A | SD / EN | PA1 | 1, codec-owned | 11 | Board to amplifier |
 | TTP223B | VCC | 3.3 V | - | 17 | Board to sensor |
 | TTP223B | GND | Ground | - | 39 | Common ground |
-| TTP223B | OUT | PA21 | 21 | 38 | Sensor to board |
+| TTP223B | OUT | PA17 | 17 | 37 | Sensor to board |
 | RGB LED | Red anode through resistor | PA7 | 7 | 29 | Board to LED |
 | RGB LED | Green anode through resistor | PA8 | 8 | 31 | Board to LED |
 | RGB LED | Blue anode through resistor | PA9 | 9 | 33 | Board to LED |
@@ -54,7 +54,7 @@ RGB red        <- PA7        (29) (30) GND           -> RGB common cathode
 RGB green      <- PA8        (31) (32)
 RGB blue       <- PA9        (33) (34) GND
                              (35) (36)
-                             (37) (38) PA21          -> TTP223B OUT
+TTP223B OUT    <- PA17       (37) (38) PA21          -> FREE
 TTP223B GND    <- GND        (39) (40) PA20          -> MAX98357A DIN
 ```
 
@@ -116,7 +116,7 @@ DIN   -> PA20, physical pin 40
 SD/EN -> PA1, physical pin 11, gpiochip0 line 1
 ```
 
-The custom overlay uses PA18, PA19, and PA20 for I2S and PA1 for amplifier shutdown control. PA21 remains the touch input. The codec driver keeps the amplifier disabled while idle and enables it after the I2S clocks stabilize.
+The `bpi-zero-clock 1.0.4-preview36` image owns PA18, PA19 and PA20 for I2S and PA1 for amplifier shutdown control. The codec driver keeps the amplifier disabled while idle and enables it after the I2S clocks stabilize. PA17 is the touch input; PA21 / physical pin 38 is free.
 
 The speaker output is differential. Connect the speaker only between `SPK+` and `SPK-`. Do not connect either speaker terminal to ground.
 
@@ -125,7 +125,7 @@ The speaker output is differential. Connect the speaker only between `SPK+` and 
 ```text
 VCC -> 3.3 V, physical pin 17
 GND -> GND, physical pin 39
-OUT -> PA21, physical pin 38, gpiochip0 line 21
+OUT -> PA17, physical pin 37, gpiochip0 line 17
 ```
 
 The core reads the touch line active-high and applies software debounce.
@@ -170,12 +170,13 @@ Do not connect USB power at the same time as a header power supply.
 - Confirm OLED pin 14 is physical pin 22, pin 15 is physical pin 13, and pin 16 is physical pin 24.
 - Confirm TTP223B VCC is not on a GPIO line.
 - Confirm amplifier BCLK, LRC, and DIN are physical pins 27, 28, and 40.
-- Confirm physical pin 38 is reserved for touch.
+- Confirm touch OUT is physical pin 37 / PA17.
+- Confirm physical pin 38 / PA21 is free.
 - Confirm the RGB LED is common-cathode and each colour has a resistor.
 - Confirm the speaker is connected only to `SPK+` and `SPK-`.
-- Run `make install`, reboot, and confirm the SPI and MAX98357A devices before use.
+- Run `./install.sh` and confirm the SPI and MAX98357A devices before use.
 
 
 ## BPI audio clock requirements
 
-The Banana Pi overlay sets `simple-audio-card,mclk-fs = <256>` so the H3/H2+ I2S driver derives the correct master clock for 44.1 kHz and 48 kHz audio. mk-piclock also decodes all MP3 playback as two-channel PCM. This preserves standard two-slot I2S framing for the MAX98357A, including when the source MP3 is mono.
+The paired `bpi-zero-clock` image sets `simple-audio-card,mclk-fs = <256>` so the H3/H2+ I2S driver derives the correct master clock for 44.1 kHz and 48 kHz audio. mk-piclock also decodes all MP3 playback as two-channel PCM. This preserves standard two-slot I2S framing for the MAX98357A, including when the source MP3 is mono.

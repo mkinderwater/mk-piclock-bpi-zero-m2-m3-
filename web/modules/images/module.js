@@ -1,4 +1,4 @@
-import {mountImageLibrary} from '/assets/js/image-library.js?v=1.9.17-bpi-m2-zero-r18';
+import {mountImageLibrary} from '/assets/js/image-library.js?v=1.9.17-bpi-m2-zero-r21';
 
 export function mount(ctx) {
     return mountImageLibrary(ctx, {

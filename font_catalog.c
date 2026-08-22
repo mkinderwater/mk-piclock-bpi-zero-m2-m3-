@@ -171,18 +171,17 @@ int mp_system_font_find_filename(const char *filename, char *key, size_t key_len
 
     struct mp_system_font_entry *entries = calloc(MP_SYSTEM_FONT_LIST_MAX, sizeof(*entries));
     if (!entries) return -1;
-
     int count = mp_system_font_scan(entries, MP_SYSTEM_FONT_LIST_MAX);
-    int result = -1;
+    int found = -1;
     for (int i = 0; i < count; i++) {
         if (strcasecmp(entries[i].filename, filename) != 0) continue;
         snprintf(key, key_len, "%s", entries[i].key);
         snprintf(path, path_len, "%s", entries[i].path);
-        result = 0;
+        found = 0;
         break;
     }
     free(entries);
-    return result;
+    return found;
 }
 
 int mp_system_font_resolve(const char *key, char *path, size_t path_len) {

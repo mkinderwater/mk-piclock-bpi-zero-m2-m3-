@@ -1,14 +1,14 @@
 /*
   mk-piclock.c
 
-  Banana Pi M2 Zero adult alarm clock core daemon.
+  Banana Pi M2 Zero alarm clock core daemon.
 
   Features:
     - SSD1322 256x64 OLED over /dev/spidev0.0
     - libgpiod GPIO for OLED DC/RST and TTP223B touch input
     - Private Unix socket control service for mk-piclock-api
     - MP3 playback using libmpg123 + ALSA PCM
-    - Alarms, fonts, weather, bedtime dimming, touch input, and config
+    - Alarms, fonts, images, messages, bedtime dimming, touch input, and config
 
   Build both services with the supplied Makefile.
 */
@@ -23,7 +23,6 @@
 #include <net/if.h>
 #include <linux/wireless.h>
 #include <linux/spi/spidev.h>
-#include <math.h>
 #include <poll.h>
 #include <pwd.h>
 #include <alsa/asoundlib.h>
@@ -49,29 +48,39 @@
 #include <gpiod.h>
 
 #include "hardware_profile.h"
-#include "aht10_sensor.h"
-#include "compiler_attrs.h"
-#include "font_catalog.h"
 #include "ipc_protocol.h"
+#include "led_control.h"
+#include "asset_format.h"
+#include "font_catalog.h"
 #include "util.h"
 
 #define safe_str mp_safe_str
+#define write_all mp_write_full
 
-#define APP_NAME "mk-clock-adult-core"
+#define APP_NAME "mk-piclock-core"
 #define APP_VERSION MP_PRODUCT_VERSION
-#define DEFAULT_CLOCK_NAME "Adult Clock"
+
+#define LED_PROFILE(fx, level, seconds, r1, g1, b1, r2, g2, b2) \
+    { .effect = (fx), .brightness = (level), .cycle_seconds = (seconds), .reserved = 0, \
+      .red1 = (r1), .green1 = (g1), .blue1 = (b1), \
+      .red2 = (r2), .green2 = (g2), .blue2 = (b2) }
+#define DEFAULT_CLOCK_NAME "Rylie"
+#define STARTUP_GREETING_SECONDS 3
 #define APP_ROOT "/opt/mk-piclock"
+#define IMAGE_DIR APP_ROOT "/assets/images"
+#define BEDTIME_IMAGE_DIR APP_ROOT "/assets/bedtime-images"
 #define MUSIC_DIR APP_ROOT "/assets/music"
+#define STORY_DIR APP_ROOT "/assets/stories"
 #define DEFAULT_ALARM_PATH APP_ROOT "/assets/default-alarm.mp3"
 #define DEFAULT_ALARM_LABEL "Built-in Alarm"
 #define MESSAGE_CHIME_PATH APP_ROOT "/assets/message-chime.mp3"
-#define MESSAGE_CHIME_LABEL "Weather Warning Chime"
+#define MESSAGE_CHIME_LABEL "Message Chime"
 #define MESSAGE_CHIME_VOLUME_MAX 55
+#define ALARM_MAX_DURATION_SECONDS 1800
 #define FONT_DIR APP_ROOT "/assets/fonts"
-#define MAX_BUILTIN_FONT_ID 3
-#define LEGACY_AUTOMATIC_FONT_ID 4
-#define FONT_POLICY_VERSION 2
-#define DEJAVU_DEFAULT_FILENAME "DejaVuSansMono.ttf"
+#define SYSTEM_DEFAULT_FONT_ID 4
+#define LEGACY_SYSTEM_DEFAULT_FONT_KEY "system-dejavu-sans-mono"
+#define SYSTEM_DEFAULT_FONT_PATH "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
 #define CONFIG_DIR APP_ROOT "/config"
 #define CONFIG_FILE CONFIG_DIR "/clock.conf"
 #define LOG_FILE CONFIG_DIR "/event.log"
@@ -79,18 +88,34 @@
 #define LOG_KEEP_BYTES 32768
 #define LOG_VIEW_LINES 200
 
-#define ROOM_SENSOR_POLL_SECONDS_DEFAULT 10
-#define ROOM_SENSOR_STALE_SECONDS_DEFAULT 120
-
 
 #define OLED_SPI_DEV MP_OLED_SPI_DEV
 #define OLED_W 256
 #define OLED_H 64
 #define OLED_ROW_BYTES (OLED_W / 2)
 #define OLED_FB_BYTES ((OLED_W * OLED_H) / 2)
+#define OLED_EDGE_PADDING 2
 #define SPI_SPEED_HZ 4000000
 #define SPI_CHUNK 4096
 
+#define MESSAGE_IMAGE_X OLED_EDGE_PADDING
+#define MESSAGE_IMAGE_Y 8
+#define MESSAGE_IMAGE_WIDTH 96
+#define MESSAGE_IMAGE_HEIGHT 48
+#define MESSAGE_IMAGE_TEXT_GAP 8
+#define MESSAGE_TEXT_RIGHT_PADDING 6
+#define MESSAGE_TEXT_X (MESSAGE_IMAGE_X + MESSAGE_IMAGE_WIDTH + MESSAGE_IMAGE_TEXT_GAP)
+#define MESSAGE_TEXT_Y 8
+#define MESSAGE_TEXT_W (OLED_W - MESSAGE_TEXT_X - MESSAGE_TEXT_RIGHT_PADDING)
+#define MESSAGE_TEXT_H 48
+#define MESSAGE_MAX_LINES 3
+#define MESSAGE_LINE_CHARS 64
+#define MESSAGE_INPUT_MAX_CHARS 180
+#define MESSAGE_FALLBACK_SCALE 1
+#define MESSAGE_TTF_MIN_PX 9
+#define MESSAGE_TTF_MAX_PX 12
+#define MESSAGE_DEFAULT_DURATION_SECONDS 30
+#define MESSAGE_DELAY_MAX_SECONDS 60
 
 
 #define GPIO_CHIP MP_GPIO_CHIP
@@ -103,10 +128,60 @@
 #define TOUCH_DIAGNOSTIC_PRESS_MS 8000u
 #define DIAGNOSTIC_SCREEN_SECONDS 30u
 #define DIAGNOSTIC_REFRESH_MS 2000u
+#define STORY_PRESS_COUNT 10
+#define STORY_PRESS_WINDOW_MS 8000u
+#define STORY_MESSAGE_MAX 64
+#define STORY_COLLAGE_MAX_IMAGES 5
+#define STORY_COLLAGE_IMAGE_SIZE 48
+#define STORY_INTRO_SECONDS 3u
+#define STORY_TITLE_SECONDS 4u
 
 #define MAX_ALARMS 7
-#define ALARM_MAX_DURATION_SECONDS 1800
 #define MUSIC_FILE_MAX 256
+#define IMAGE_FILE_MAX 128
+#define CLOCK_IMAGE_CHANGE_MAX_SECONDS 300
+#define BEDTIME_IMAGE_CHANGE_SECONDS 300
+#define CLOCK_TIME_Y_OFFSET -7
+#define CLOCK_FOOTER_H 11
+#define CLOCK_FOOTER_TEXT_Y (OLED_H - 9)
+#define CLOCK_EDGE_PADDING OLED_EDGE_PADDING
+#define CLOCK_CONTENT_RIGHT_PIXEL (OLED_W - CLOCK_EDGE_PADDING - 1)
+#define CLOCK_SECONDS_LINE_Y (OLED_H - CLOCK_FOOTER_H - 1)
+#define CLOCK_SECONDS_LINE_LEVEL 12
+#define CLOCK_STATUS_TEXT_X CLOCK_EDGE_PADDING
+#define CLOCK_IMAGE_X CLOCK_STATUS_TEXT_X
+#define CLOCK_IMAGE_Y CLOCK_EDGE_PADDING
+#define CLOCK_IMAGE_MAX_WIDTH 96
+#define CLOCK_IMAGE_BOTTOM_PIXEL (CLOCK_SECONDS_LINE_Y - CLOCK_EDGE_PADDING - 1)
+#define CLOCK_IMAGE_HEIGHT (CLOCK_IMAGE_BOTTOM_PIXEL - CLOCK_IMAGE_Y + 1)
+#define CLOCK_IMAGE_FONT_GAP CLOCK_EDGE_PADDING
+#define CLOCK_STATUS_CONTENT_GAP 7
+#define SONG_METADATA_TEXT_MAX (MP_ID3_TEXT_MAX * 2 + 4)
+#define SONG_SCROLL_SPEED_PX_PER_SEC 18u
+#define SONG_SCROLL_GAP_PX 24
+#define SONG_SCROLL_FRAME_US 75000u
+
+#if CLOCK_STATUS_TEXT_X != CLOCK_EDGE_PADDING
+#error "Alarm footer left padding must use CLOCK_EDGE_PADDING"
+#endif
+#if CLOCK_IMAGE_X != CLOCK_STATUS_TEXT_X
+#error "Clock artwork and ALARM text must share the same left pixel"
+#endif
+#if MESSAGE_IMAGE_X != CLOCK_STATUS_TEXT_X
+#error "Message artwork and ALARM text must share the same left pixel"
+#endif
+#if MESSAGE_IMAGE_X != CLOCK_IMAGE_X || MESSAGE_IMAGE_Y != 8
+#error "Message artwork must preserve X=2 alignment and Y=8 placement"
+#endif
+#if MESSAGE_IMAGE_WIDTH != CLOCK_IMAGE_MAX_WIDTH || MESSAGE_IMAGE_HEIGHT != CLOCK_IMAGE_HEIGHT
+#error "Message artwork must preserve the normal 96x48 clock image viewport"
+#endif
+#if MESSAGE_TEXT_X != 106 || MESSAGE_TEXT_Y != 8 || MESSAGE_TEXT_W != 144 || MESSAGE_TEXT_H != 48
+#error "Message text viewport must remain 144x48 at X=106, Y=8"
+#endif
+#if MESSAGE_TTF_MIN_PX != 9 || MESSAGE_TTF_MAX_PX != 12 || MESSAGE_FALLBACK_SCALE != 1
+#error "Message typography must remain independent and compact"
+#endif
 
 
 #define CORE_RUNTIME_DIR "/run/mk-piclock"
@@ -117,6 +192,43 @@
 static volatile sig_atomic_t g_running = 1;
 static time_t g_start_time = 0;
 static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
+static char g_footer_alarm_label[32] = "";
+static int g_footer_content_min_x = CLOCK_STATUS_TEXT_X;
+
+struct clock_tick_cache {
+    uint8_t colon_off_fb[OLED_FB_BYTES];
+    uint8_t colon_on_fb[OLED_FB_BYTES];
+    int valid;
+};
+
+static struct clock_tick_cache g_clock_tick_cache = {
+    .valid = 0
+};
+
+struct rotating_image_state {
+    char file[IMAGE_FILE_MAX];
+    time_t next_change;
+};
+
+static struct rotating_image_state g_rotating_images[2];
+
+struct story_collage_state {
+    char files[STORY_COLLAGE_MAX_IMAGES][IMAGE_FILE_MAX];
+    int count;
+};
+
+static struct story_collage_state g_story_collage;
+
+struct image_raw_cache {
+    char file[IMAGE_FILE_MAX];
+    int bedtime;
+    uint8_t raw[MP_IMAGE_RAW_BYTES];
+    int valid;
+    unsigned long generation;
+};
+
+static pthread_mutex_t g_image_raw_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct image_raw_cache g_image_raw_cache = { .file = "", .bedtime = 0, .valid = 0, .generation = 0 };
 
 struct alarm_slot {
     int enabled;
@@ -129,20 +241,37 @@ struct alarm_slot {
     char music_file[MUSIC_FILE_MAX]; /* empty = random uploaded MP3 */
 };
 
+static time_t next_alarm_time(const struct alarm_slot alarms[MAX_ALARMS], time_t now,
+                              int *alarm_id);
+
 struct app_state {
-    int display_mode;       /* 0 clock, 1 clear, 3 diagnostics */
+    int display_mode;       /* 0 clock, 1 clear, 2 message, 3 diagnostics */
     int display_dirty;      /* set by API IPC thread; drawn by main OLED loop */
     int diagnostic_return_mode;
     time_t diagnostic_until;
+    char message_image_file[IMAGE_FILE_MAX];
+    int message_image_bedtime;
+    time_t message_until;   /* unix time; 0 = no active message */
+    char message_text[192];
+    char pending_message_image_file[IMAGE_FILE_MAX];
+    int pending_message_image_bedtime;
+    int pending_message_notification_sound;
+    char pending_message_text[192];
+    time_t pending_message_at;
     int global_volume;
+    int story_mode_enabled;
+    int story_volume;
+    char story_message[STORY_MESSAGE_MAX];
+    int story_playing;
+    uint64_t story_intro_until_ms;
+    uint64_t story_title_until_ms;
     int bedtime_enabled;
     int bedtime_start_hour;
     int bedtime_start_min;
     int bedtime_end_hour;
     int bedtime_end_min;
     int bedtime_dim_percent;
-    int weather_warning_chime_enabled;
-    int weather_warning_chime_during_bedtime;
+    int bedtime_music_enabled;
     int oled_contrast_current;
     int oled_master_current;
     int oled_brightness_current;
@@ -152,25 +281,27 @@ struct app_state {
     char audio_file[MUSIC_FILE_MAX];
     char audio_title[MP_ID3_TEXT_MAX];
     char audio_artist[MP_ID3_TEXT_MAX];
+    char audio_display[SONG_METADATA_TEXT_MAX];
     uint64_t audio_scroll_started_ms;
-    int bluetooth_audio_playing;
-    char bluetooth_audio_title[MP_ID3_TEXT_MAX];
-    char bluetooth_audio_artist[MP_ID3_TEXT_MAX];
-    uint64_t bluetooth_audio_scroll_started_ms;
-    int bluetooth_pairing_passkey_active;
-    char bluetooth_pairing_passkey[MP_IPC_BLUETOOTH_PASSKEY_MAX];
+    int show_song_metadata;
     int alarm_active;             /* 1 only while an alarm MP3 is currently playing */
     int alarm_volume_percent;     /* current alarm ramp volume, 0..100 */
-    long long last_successful_alarm; /* epoch when alarm audio last opened successfully */
-    int alarm_replay_guard_migrated; /* one-time migration from last_successful_alarm */
+    long long last_successful_alarm;
+    int alarm_replay_guard_migrated;
     struct alarm_slot alarms[MAX_ALARMS];
+    struct mp_led_profile led_profiles[MP_LED_SCENE_COUNT];
+    struct mp_led_global_settings led_settings;
+    int led_bedtime_fade_active;
+    int led_preview_scene;
+    time_t led_preview_until;
+    int led_preview_bypass_master;
+    int led_preview_raw_output;
+    struct mp_led_profile led_preview_profile;
     int oled_ok;
     char clock_name[64];
-    int oled_font;         /* 0..3 built-in; external fonts use oled_font_file */
+    int oled_font;         /* 0 seven, 1 seven thin, 2 pixel, 3 pixel bold, 4 Linux default */
     char oled_font_file[128]; /* uploaded filename or system font key, empty = built-in */
-    char inside_font_file[128]; /* empty = follow clock font; otherwise system/uploaded font */
     int oled_font_size;    /* TrueType pixel size */
-    int font_policy_version;
     int clock_24h_mode;    /* 0 = 12-hour, 1 = 24-hour */
     int oled_color;        /* GUI panel colour: yellow, green, or white */
     pthread_mutex_t lock;
@@ -181,15 +312,29 @@ static struct app_state g_state = {
     .display_dirty = 1,
     .diagnostic_return_mode = 0,
     .diagnostic_until = 0,
+    .message_image_file = "",
+    .message_image_bedtime = 0,
+    .message_until = 0,
+    .message_text = "",
+    .pending_message_image_file = "",
+    .pending_message_image_bedtime = 0,
+    .pending_message_notification_sound = 0,
+    .pending_message_text = "",
+    .pending_message_at = 0,
     .global_volume = 80,
+    .story_mode_enabled = 0,
+    .story_volume = 55,
+    .story_message = "STORY MODE!",
+    .story_playing = 0,
+    .story_intro_until_ms = 0,
+    .story_title_until_ms = 0,
     .bedtime_enabled = 0,
     .bedtime_start_hour = 21,
     .bedtime_start_min = 0,
     .bedtime_end_hour = 7,
     .bedtime_end_min = 0,
     .bedtime_dim_percent = 35,
-    .weather_warning_chime_enabled = 1,
-    .weather_warning_chime_during_bedtime = 0,
+    .bedtime_music_enabled = 1,
     .oled_contrast_current = -1,
     .oled_master_current = -1,
     .oled_brightness_current = -1,
@@ -199,161 +344,36 @@ static struct app_state g_state = {
     .audio_file = "",
     .audio_title = "",
     .audio_artist = "",
+    .audio_display = "",
     .audio_scroll_started_ms = 0,
-    .bluetooth_audio_playing = 0,
-    .bluetooth_audio_title = "",
-    .bluetooth_audio_artist = "",
-    .bluetooth_audio_scroll_started_ms = 0,
-    .bluetooth_pairing_passkey_active = 0,
-    .bluetooth_pairing_passkey = "",
+    .show_song_metadata = 1,
     .alarm_active = 0,
     .alarm_volume_percent = 0,
     .last_successful_alarm = 0,
     .alarm_replay_guard_migrated = 0,
+    .led_profiles = {
+        [MP_LED_SCENE_ALARM] = LED_PROFILE(MP_LED_EFFECT_FADE, 70, 8, 255, 0, 0, 255, 160, 0),
+        [MP_LED_SCENE_BEDTIME] = LED_PROFILE(MP_LED_EFFECT_SOLID, 3, 8, 255, 48, 0, 255, 48, 0),
+        [MP_LED_SCENE_MESSAGE] = LED_PROFILE(MP_LED_EFFECT_FADE, 35, 8, 0, 150, 255, 255, 255, 255),
+        [MP_LED_SCENE_MUSIC] = LED_PROFILE(MP_LED_EFFECT_RAINBOW, 40, 12, 255, 0, 0, 0, 0, 255),
+        [MP_LED_SCENE_DAYTIME] = LED_PROFILE(MP_LED_EFFECT_SOLID, 5, 8, 255, 220, 160, 255, 220, 160),
+        [MP_LED_SCENE_STORIES] = LED_PROFILE(MP_LED_EFFECT_FADE, 15, 8, 125, 45, 255, 0, 90, 255),
+        [MP_LED_SCENE_TOUCH] = LED_PROFILE(MP_LED_EFFECT_FADE, 60, 2, 255, 255, 255, 0, 0, 0)
+    },
+    .led_settings = {1, 100, 100, 65, 80, 0, 15, 1, 60, 255, 255, 255},
+    .led_bedtime_fade_active = 0,
+    .led_preview_scene = -1,
+    .led_preview_until = 0,
+    .led_preview_bypass_master = 0,
+    .led_preview_raw_output = 0,
+    .led_preview_profile = {0},
     .oled_ok = 0,
     .clock_name = DEFAULT_CLOCK_NAME,
-    .oled_font = 0,
+    .oled_font = SYSTEM_DEFAULT_FONT_ID,
     .oled_font_file = "",
-    .inside_font_file = "",
     .oled_font_size = 48,
-    .font_policy_version = 0,
     .clock_24h_mode = 0,
     .oled_color = MP_OLED_COLOR_GREEN,
-    .lock = PTHREAD_MUTEX_INITIALIZER
-};
-
-
-struct weather_slot_state {
-    int kind;
-    char label[8];
-    char date_label[16];
-    int temperature_c;
-    int temperature_available;
-    int low_temperature_c;
-    int low_temperature_available;
-    int low_hour;
-    int high_temperature_c;
-    int high_temperature_available;
-    int high_hour;
-    int precipitation_probability_percent;
-    int icon;
-};
-
-struct weather_dashboard_state {
-    char location[64];
-    int warning_count;
-    char warning_descriptions[MP_WEATHER_WARNING_SLOTS][MP_WEATHER_WARNING_TEXT_MAX];
-    int current_temperature_c;
-    int current_temperature_available;
-    int current_temperature_is_forecast;
-    int humidity_percent;
-    int humidity_available;
-    int precipitation_probability_percent;
-    int uv_index;
-    time_t observed_at;
-    struct weather_slot_state slots[MP_WEATHER_FORECAST_SLOTS];
-    pthread_mutex_t lock;
-};
-
-struct weather_dashboard_snapshot {
-    char location[64];
-    int warning_count;
-    char warning_descriptions[MP_WEATHER_WARNING_SLOTS][MP_WEATHER_WARNING_TEXT_MAX];
-    int current_temperature_c;
-    int current_temperature_available;
-    int current_temperature_is_forecast;
-    int humidity_percent;
-    int humidity_available;
-    int precipitation_probability_percent;
-    int uv_index;
-    time_t observed_at;
-    struct weather_slot_state slots[MP_WEATHER_FORECAST_SLOTS];
-};
-
-static struct weather_dashboard_state g_weather = {
-    .location = "",
-    .warning_count = 0,
-    .warning_descriptions = {{0}},
-    .current_temperature_c = 0,
-    .current_temperature_available = 0,
-    .current_temperature_is_forecast = 0,
-    .humidity_percent = 0,
-    .humidity_available = 0,
-    .precipitation_probability_percent = 0,
-    .uv_index = 0,
-    .observed_at = 0,
-    .slots = {
-        { .kind = MP_WEATHER_SLOT_ROOM, .label = "INSIDE", .temperature_available = 0, .icon = MP_WEATHER_ICON_UNKNOWN },
-        { .kind = MP_WEATHER_SLOT_FORECAST, .label = "LATER", .temperature_available = 0, .icon = MP_WEATHER_ICON_UNKNOWN },
-        { .kind = MP_WEATHER_SLOT_FORECAST, .label = "LATER", .temperature_available = 0, .icon = MP_WEATHER_ICON_UNKNOWN }
-    },
-    .lock = PTHREAD_MUTEX_INITIALIZER
-};
-
-/*
- * The active warning is owned by the OLED render thread. Weather updates may
- * replace the pending warning list at any time, but this copy is not changed
- * until the current display period reaches its natural boundary.
- */
-struct weather_warning_display_state {
-    char text[MP_WEATHER_WARNING_TEXT_MAX];
-    uint64_t started_ms;
-    int refresh_needed;
-};
-
-static struct weather_warning_display_state g_weather_warning_display = {
-    .text = "",
-    .started_ms = 0,
-    .refresh_needed = 0
-};
-
-
-enum room_sensor_status {
-    ROOM_SENSOR_DISABLED = 0,
-    ROOM_SENSOR_WAITING = 1,
-    ROOM_SENSOR_ACTIVE = 2,
-    ROOM_SENSOR_STALE = 3,
-    ROOM_SENSOR_ERROR = 4
-};
-
-struct room_sensor_state {
-    int enabled;
-    enum room_sensor_status status;
-    char device[128];
-    int address;
-    int poll_seconds;
-    int stale_seconds;
-    double temperature_c;
-    double humidity_percent;
-    time_t measured_at;
-    char error[160];
-    pthread_mutex_t lock;
-};
-
-struct room_sensor_snapshot {
-    int enabled;
-    enum room_sensor_status status;
-    char device[128];
-    int address;
-    int poll_seconds;
-    int stale_seconds;
-    double temperature_c;
-    double humidity_percent;
-    time_t measured_at;
-    char error[160];
-};
-
-static struct room_sensor_state g_room_sensor = {
-    .enabled = 1,
-    .status = ROOM_SENSOR_WAITING,
-    .device = MP_AHT10_DEFAULT_DEVICE,
-    .address = MP_AHT10_DEFAULT_ADDRESS,
-    .poll_seconds = ROOM_SENSOR_POLL_SECONDS_DEFAULT,
-    .stale_seconds = ROOM_SENSOR_STALE_SECONDS_DEFAULT,
-    .temperature_c = 0.0,
-    .humidity_percent = 0.0,
-    .measured_at = 0,
-    .error = "",
     .lock = PTHREAD_MUTEX_INITIALIZER
 };
 
@@ -373,19 +393,13 @@ static struct font_cache_state g_font = {
     .loaded_size = 0
 };
 
-static char g_dashboard_fit_font[128] = "";
-static int g_dashboard_fit_upper_size = 0;
-static int g_dashboard_fit_selected_size = 0;
-static char g_room_fit_font[128] = "";
-static int g_room_fit_upper_size = 0;
-static int g_room_fit_selected_size = 0;
-
 struct audio_player_state {
     pthread_mutex_t lock;
     pthread_cond_t stopped;
     int running;
     int stop_requested;
     int alarm_mode;
+    int notification_mode;
     int timed_out;
     uint64_t alarm_deadline_ms;
     char file[MUSIC_FILE_MAX];
@@ -397,6 +411,7 @@ static struct audio_player_state g_audio = {
     .running = 0,
     .stop_requested = 0,
     .alarm_mode = 0,
+    .notification_mode = 0,
     .timed_out = 0,
     .alarm_deadline_ms = 0,
     .file = ""
@@ -422,7 +437,7 @@ static struct oled_dev g_oled = {
     .prev_valid = 0
 };
 
-/* Drawing normally targets the physical OLED framebuffer. The preview renderer
+/* Drawing normally targets the physical OLED framebuffer. The message editor
  * can render into a thread-local scratch framebuffer so its browser preview is
  * produced by the exact same renderer without changing the physical screen. */
 static _Thread_local uint8_t *g_oled_render_fb = NULL;
@@ -430,14 +445,6 @@ static _Thread_local uint8_t *g_oled_render_fb = NULL;
 static uint8_t *oled_draw_fb(void) {
     return g_oled_render_fb ? g_oled_render_fb : g_oled.fb;
 }
-
-struct dashboard_tick_cache {
-    uint8_t colon_off_fb[OLED_FB_BYTES];
-    uint8_t colon_on_fb[OLED_FB_BYTES];
-    int valid;
-};
-
-static struct dashboard_tick_cache g_dashboard_tick_cache = { .valid = 0 };
 
 struct touch_dev {
     struct gpiod_chip *chip;
@@ -454,6 +461,8 @@ static struct touch_dev g_touch = {
     .ready = 0,
     .pressed = 0
 };
+
+static void touch_get_state(int *ready, int *pressed);
 
 static void on_signal(int sig) {
     (void)sig;
@@ -566,8 +575,6 @@ static void log_trim_if_needed_locked(void) {
     free(buf);
 }
 
-static void app_log(const char *category, const char *fmt, ...) MP_PRINTF_LIKE(2, 3);
-
 static void app_log(const char *category, const char *fmt, ...) {
     char msg[512];
     va_list ap;
@@ -595,151 +602,6 @@ static void app_log(const char *category, const char *fmt, ...) {
         fclose(f);
     }
     pthread_mutex_unlock(&g_log_lock);
-}
-
-
-static const char *room_sensor_status_name(enum room_sensor_status status)
-{
-    switch (status) {
-        case ROOM_SENSOR_DISABLED: return "disabled";
-        case ROOM_SENSOR_WAITING: return "waiting";
-        case ROOM_SENSOR_ACTIVE: return "active";
-        case ROOM_SENSOR_STALE: return "stale";
-        case ROOM_SENSOR_ERROR: return "error";
-        default: return "unknown";
-    }
-}
-
-static int env_switch(const char *name, int fallback)
-{
-    const char *value = getenv(name);
-    if (!value || !*value) return fallback;
-    if (strcasecmp(value, "1") == 0 || strcasecmp(value, "true") == 0 ||
-        strcasecmp(value, "yes") == 0 || strcasecmp(value, "on") == 0)
-        return 1;
-    if (strcasecmp(value, "0") == 0 || strcasecmp(value, "false") == 0 ||
-        strcasecmp(value, "no") == 0 || strcasecmp(value, "off") == 0)
-        return 0;
-    app_log("room-sensor", "Ignoring invalid %s=%s", name, value);
-    return fallback;
-}
-
-static int env_number(const char *name, int fallback, int minimum, int maximum, int base)
-{
-    const char *value = getenv(name);
-    if (!value || !*value) return fallback;
-    char *end = NULL;
-    errno = 0;
-    long parsed = strtol(value, &end, base);
-    if (errno != 0 || !end || *end || parsed < minimum || parsed > maximum) {
-        app_log("room-sensor", "Ignoring invalid %s=%s", name, value);
-        return fallback;
-    }
-    return (int)parsed;
-}
-
-static void room_sensor_configure(void)
-{
-    pthread_mutex_lock(&g_room_sensor.lock);
-    g_room_sensor.enabled = env_switch("MK_AHT10_ENABLED", 1);
-    const char *device = getenv("MK_AHT10_DEVICE");
-    safe_str(g_room_sensor.device, sizeof(g_room_sensor.device),
-             device && *device ? device : MP_AHT10_DEFAULT_DEVICE);
-    g_room_sensor.address = env_number("MK_AHT10_ADDRESS",
-                                       MP_AHT10_DEFAULT_ADDRESS, 0x03, 0x77, 0);
-    g_room_sensor.poll_seconds = env_number("MK_AHT10_POLL_SECONDS",
-                                            ROOM_SENSOR_POLL_SECONDS_DEFAULT, 2, 300, 10);
-    g_room_sensor.stale_seconds = env_number("MK_AHT10_STALE_SECONDS",
-                                             ROOM_SENSOR_STALE_SECONDS_DEFAULT, 10, 3600, 10);
-    if (g_room_sensor.stale_seconds < g_room_sensor.poll_seconds * 2)
-        g_room_sensor.stale_seconds = g_room_sensor.poll_seconds * 2;
-    g_room_sensor.status = g_room_sensor.enabled ? ROOM_SENSOR_WAITING : ROOM_SENSOR_DISABLED;
-    g_room_sensor.error[0] = '\0';
-    pthread_mutex_unlock(&g_room_sensor.lock);
-}
-
-static void room_sensor_snapshot(struct room_sensor_snapshot *out)
-{
-    if (!out) return;
-    pthread_mutex_lock(&g_room_sensor.lock);
-    out->enabled = g_room_sensor.enabled;
-    out->status = g_room_sensor.status;
-    safe_str(out->device, sizeof(out->device), g_room_sensor.device);
-    out->address = g_room_sensor.address;
-    out->poll_seconds = g_room_sensor.poll_seconds;
-    out->stale_seconds = g_room_sensor.stale_seconds;
-    out->temperature_c = g_room_sensor.temperature_c;
-    out->humidity_percent = g_room_sensor.humidity_percent;
-    out->measured_at = g_room_sensor.measured_at;
-    safe_str(out->error, sizeof(out->error), g_room_sensor.error);
-    pthread_mutex_unlock(&g_room_sensor.lock);
-}
-
-static void mark_display_dirty(void)
-{
-    pthread_mutex_lock(&g_state.lock);
-    g_state.display_dirty = 1;
-    pthread_mutex_unlock(&g_state.lock);
-}
-
-static void room_sensor_sleep(int seconds)
-{
-    for (int elapsed = 0; g_running && elapsed < seconds; elapsed++) sleep(1);
-}
-
-static void *room_sensor_thread_main(void *arg)
-{
-    (void)arg;
-    struct room_sensor_snapshot config;
-    room_sensor_snapshot(&config);
-    if (!config.enabled) return NULL;
-
-    app_log("room-sensor", "AHT10 polling started on %s address 0x%02X",
-            config.device, config.address);
-
-    enum room_sensor_status previous_status = ROOM_SENSOR_WAITING;
-    char previous_error[160] = "";
-    while (g_running) {
-        struct mp_aht10_sample sample;
-        char error[160] = "";
-        int read_result = mp_aht10_read(config.device, config.address, &sample,
-                                        error, sizeof(error));
-        enum room_sensor_status next_status;
-        time_t now = time(NULL);
-
-        pthread_mutex_lock(&g_room_sensor.lock);
-        if (read_result == 0) {
-            g_room_sensor.temperature_c = sample.temperature_c;
-            g_room_sensor.humidity_percent = sample.humidity_percent;
-            g_room_sensor.measured_at = sample.measured_at;
-            g_room_sensor.error[0] = '\0';
-            next_status = ROOM_SENSOR_ACTIVE;
-        } else {
-            safe_str(g_room_sensor.error, sizeof(g_room_sensor.error), error);
-            if (g_room_sensor.measured_at > 0 &&
-                now - g_room_sensor.measured_at <= g_room_sensor.stale_seconds)
-                next_status = ROOM_SENSOR_STALE;
-            else
-                next_status = ROOM_SENSOR_ERROR;
-        }
-        g_room_sensor.status = next_status;
-        pthread_mutex_unlock(&g_room_sensor.lock);
-
-        mark_display_dirty();
-
-        if (next_status == ROOM_SENSOR_ACTIVE && previous_status != ROOM_SENSOR_ACTIVE) {
-            app_log("room-sensor", "AHT10 ready: %.1f C, %.1f%% RH",
-                    sample.temperature_c, sample.humidity_percent);
-        } else if (next_status != ROOM_SENSOR_ACTIVE &&
-                   (next_status != previous_status || strcmp(previous_error, error) != 0)) {
-            app_log("room-sensor", "AHT10 %s: %s",
-                    room_sensor_status_name(next_status), error[0] ? error : "reading unavailable");
-        }
-        previous_status = next_status;
-        safe_str(previous_error, sizeof(previous_error), error);
-        room_sensor_sleep(config.poll_seconds);
-    }
-    return NULL;
 }
 
 static void sanitize_clock_name(char *s) {
@@ -771,7 +633,29 @@ static void sanitize_clock_name(char *s) {
 }
 
 static int safe_asset_filename(const char *name);
+static void sanitize_message_text(char *s, size_t s_len);
 
+
+static int has_raw_ext(const char *name) {
+    const char *dot = strrchr(name ? name : "", '.');
+    return dot && strcasecmp(dot, ".raw") == 0;
+}
+
+static int safe_image_filename(const char *name) {
+    return safe_asset_filename(name) && has_raw_ext(name);
+}
+
+static const char *image_dir(int bedtime) {
+    return bedtime ? BEDTIME_IMAGE_DIR : IMAGE_DIR;
+}
+
+static int make_image_path_by_file(const char *file, int bedtime, char *out, size_t out_len) {
+    if (!out || out_len == 0) return -1;
+    out[0] = '\0';
+    if (!safe_image_filename(file)) return -1;
+    int written = snprintf(out, out_len, "%s/%s", image_dir(bedtime), file);
+    return written > 0 && (size_t)written < out_len ? 0 : -1;
+}
 
 static int has_font_ext(const char *name) {
     const char *dot = strrchr(name ? name : "", '.');
@@ -792,6 +676,10 @@ static int safe_asset_filename(const char *name) {
 static void make_font_path(const char *file, char *out, size_t out_len) {
     if (!out || out_len == 0) return;
     out[0] = '\0';
+    if (file && strcmp(file, LEGACY_SYSTEM_DEFAULT_FONT_KEY) == 0) {
+        safe_str(out, out_len, SYSTEM_DEFAULT_FONT_PATH);
+        return;
+    }
     if (mp_system_font_is_key(file)) {
         (void)mp_system_font_resolve(file, out, out_len);
         return;
@@ -806,12 +694,12 @@ static int clamp_int(int v, int lo, int hi) {
 }
 
 static int local_date_key(const struct tm *tmv) {
-    if (!tmv || tmv->tm_year < 70 || tmv->tm_year > 8099 ||
-        tmv->tm_mon < 0 || tmv->tm_mon > 11 ||
-        tmv->tm_mday < 1 || tmv->tm_mday > 31)
-        return 0;
-    return (tmv->tm_year + 1900) * 10000 +
-           (tmv->tm_mon + 1) * 100 + tmv->tm_mday;
+    if (!tmv) return 0;
+    int year = tmv->tm_year + 1900;
+    int month = tmv->tm_mon + 1;
+    if (year < 1970 || year > 9999 || month < 1 || month > 12 ||
+        tmv->tm_mday < 1 || tmv->tm_mday > 31) return 0;
+    return year * 10000 + month * 100 + tmv->tm_mday;
 }
 
 static int has_mp3_ext(const char *name) {
@@ -826,13 +714,37 @@ static void make_music_path(const char *file, char *out, size_t out_len) {
 
 
 enum asset_list_kind {
-    ASSET_LIST_MUSIC_MP3 = 1,
-    ASSET_LIST_FONT = 2
+    ASSET_LIST_IMAGE_RAW = 1,
+    ASSET_LIST_MUSIC_MP3 = 2,
+    ASSET_LIST_FONT = 3
 };
+
+static void invalidate_image_raw_cache(void) {
+    pthread_mutex_lock(&g_image_raw_cache_lock);
+    g_image_raw_cache.valid = 0;
+    g_image_raw_cache.file[0] = '\0';
+    g_image_raw_cache.generation++;
+    pthread_mutex_unlock(&g_image_raw_cache_lock);
+}
+
+static void invalidate_image_assets(int bedtime) {
+    invalidate_image_raw_cache();
+    struct rotating_image_state *state = &g_rotating_images[bedtime ? 1 : 0];
+    state->file[0] = '\0';
+    state->next_change = 0;
+}
 
 
 static int asset_file_matches_kind(const char *dir, const char *name, int kind) {
-    if (!dir || !name || !safe_asset_filename(name)) return 0;
+    if (!dir || !name) return 0;
+    if (kind == ASSET_LIST_IMAGE_RAW) {
+        if (!safe_image_filename(name)) return 0;
+        char path[512];
+        snprintf(path, sizeof(path), "%s/%s", dir, name);
+        struct stat st;
+        return stat(path, &st) == 0 && MP_IMAGE_RAW_SIZE_VALID(st.st_size);
+    }
+    if (!safe_asset_filename(name)) return 0;
     if (kind == ASSET_LIST_MUSIC_MP3) return has_mp3_ext(name);
     if (kind == ASSET_LIST_FONT) return has_font_ext(name);
     return 0;
@@ -862,69 +774,46 @@ static int scan_asset_files(const char *dir, int kind, char files[][ASSET_LIST_N
     return count;
 }
 
-static int select_dejavu_default_font(int force) {
+static int apply_default_font_selection(void) {
     char current[sizeof(g_state.oled_font_file)];
     int builtin;
-
     pthread_mutex_lock(&g_state.lock);
     safe_str(current, sizeof(current), g_state.oled_font_file);
     builtin = g_state.oled_font;
     pthread_mutex_unlock(&g_state.lock);
 
-    if (!force) {
-        if (current[0]) {
-            char current_path[MP_SYSTEM_FONT_PATH_MAX];
-            make_font_path(current, current_path, sizeof(current_path));
-            if (current_path[0] && access(current_path, R_OK) == 0) return 0;
-        } else if (builtin >= 0 && builtin <= MAX_BUILTIN_FONT_ID) {
-            return 0;
-        }
+    int current_valid = 0;
+    if (current[0] && strcmp(current, LEGACY_SYSTEM_DEFAULT_FONT_KEY) != 0) {
+        char path[MP_SYSTEM_FONT_PATH_MAX];
+        make_font_path(current, path, sizeof(path));
+        current_valid = path[0] && access(path, R_OK) == 0;
     }
+    if (current_valid || (!current[0] && builtin != SYSTEM_DEFAULT_FONT_ID)) return 0;
 
-    char dejavu_key[sizeof(g_state.oled_font_file)] = "";
-    char dejavu_path[MP_SYSTEM_FONT_PATH_MAX] = "";
-    int found = mp_system_font_find_filename(DEJAVU_DEFAULT_FILENAME,
-                                              dejavu_key, sizeof(dejavu_key),
-                                              dejavu_path, sizeof(dejavu_path)) == 0 &&
-                dejavu_key[0] && dejavu_path[0] && access(dejavu_path, R_OK) == 0;
+    char candidate[sizeof(g_state.oled_font_file)] = "";
+    char files[ASSET_LIST_MAX_FILES][ASSET_LIST_NAME_MAX];
+    int uploaded_count = scan_asset_files(FONT_DIR, ASSET_LIST_FONT, files, ASSET_LIST_MAX_FILES);
+    if (uploaded_count > 0) {
+        safe_str(candidate, sizeof(candidate), files[0]);
+    } else {
+        char system_path[MP_SYSTEM_FONT_PATH_MAX];
+        (void)mp_system_font_find_filename("DejaVuSansMono.ttf", candidate, sizeof(candidate),
+                                           system_path, sizeof(system_path));
+    }
 
     int changed = 0;
     pthread_mutex_lock(&g_state.lock);
     if (strcmp(g_state.oled_font_file, current) == 0 && g_state.oled_font == builtin) {
-        const char *next_file = found ? dejavu_key : "";
-        if (strcmp(g_state.oled_font_file, next_file) != 0 || g_state.oled_font != 0) {
-            safe_str(g_state.oled_font_file, sizeof(g_state.oled_font_file), next_file);
-            g_state.oled_font = 0;
+        if (strcmp(g_state.oled_font_file, candidate) != 0 ||
+            g_state.oled_font != SYSTEM_DEFAULT_FONT_ID) {
+            safe_str(g_state.oled_font_file, sizeof(g_state.oled_font_file), candidate);
+            g_state.oled_font = SYSTEM_DEFAULT_FONT_ID;
             g_state.display_dirty = 1;
             changed = 1;
         }
     }
     pthread_mutex_unlock(&g_state.lock);
-
-    if (!found)
-        app_log("display", "DejaVu Sans Mono is unavailable; using built-in Seven Segment fallback");
     return changed;
-}
-
-static int migrate_font_policy(void) {
-    int previous_policy;
-    int previous_builtin;
-    int had_file;
-
-    pthread_mutex_lock(&g_state.lock);
-    previous_policy = g_state.font_policy_version;
-    previous_builtin = g_state.oled_font;
-    had_file = g_state.oled_font_file[0] != '\0';
-    if (g_state.oled_font == LEGACY_AUTOMATIC_FONT_ID)
-        g_state.oled_font = 0;
-    if (g_state.oled_font < 0 || g_state.oled_font > MAX_BUILTIN_FONT_ID)
-        g_state.oled_font = 0;
-    g_state.font_policy_version = FONT_POLICY_VERSION;
-    pthread_mutex_unlock(&g_state.lock);
-
-    int fresh_default = previous_policy == 0 && !had_file && previous_builtin == 0;
-    int legacy_automatic_without_file = previous_builtin == LEGACY_AUTOMATIC_FONT_ID && !had_file;
-    return select_dejavu_default_font(fresh_default || legacy_automatic_without_file);
 }
 
 static void init_alarm_defaults(void) {
@@ -940,55 +829,113 @@ static void init_alarm_defaults(void) {
     }
 }
 
+
 static void reset_persistent_state_locked(void) {
     g_state.display_mode = 0;
     g_state.display_dirty = 1;
     g_state.diagnostic_return_mode = 0;
     g_state.diagnostic_until = 0;
+    g_state.message_image_file[0] = '\0';
+    g_state.message_image_bedtime = 0;
+    g_state.message_until = 0;
+    g_state.message_text[0] = '\0';
+    g_state.pending_message_image_file[0] = '\0';
+    g_state.pending_message_image_bedtime = 0;
+    g_state.pending_message_notification_sound = 0;
+    g_state.pending_message_text[0] = '\0';
+    g_state.pending_message_at = 0;
     g_state.global_volume = 80;
+    g_state.story_mode_enabled = 0;
+    g_state.story_volume = 55;
+    safe_str(g_state.story_message, sizeof(g_state.story_message), "STORY MODE!");
+    g_state.story_playing = 0;
+    g_state.story_intro_until_ms = 0;
+    g_state.story_title_until_ms = 0;
     g_state.bedtime_enabled = 0;
     g_state.bedtime_start_hour = 21;
     g_state.bedtime_start_min = 0;
     g_state.bedtime_end_hour = 7;
     g_state.bedtime_end_min = 0;
     g_state.bedtime_dim_percent = 35;
-    g_state.weather_warning_chime_enabled = 1;
-    g_state.weather_warning_chime_during_bedtime = 0;
+    g_state.bedtime_music_enabled = 1;
+    g_state.show_song_metadata = 1;
     g_state.last_successful_alarm = 0;
     g_state.alarm_replay_guard_migrated = 1;
     safe_str(g_state.clock_name, sizeof(g_state.clock_name), DEFAULT_CLOCK_NAME);
-    g_state.oled_font = 0;
+    g_state.oled_font = SYSTEM_DEFAULT_FONT_ID;
     g_state.oled_font_file[0] = '\0';
-    g_state.inside_font_file[0] = '\0';
     g_state.oled_font_size = 48;
-    g_state.font_policy_version = 0;
     g_state.clock_24h_mode = 0;
     g_state.oled_color = MP_OLED_COLOR_GREEN;
-    init_alarm_defaults();
+    g_state.led_profiles[MP_LED_SCENE_ALARM] =
+        (struct mp_led_profile)LED_PROFILE(MP_LED_EFFECT_FADE, 70, 8, 255, 0, 0, 255, 160, 0);
+    g_state.led_profiles[MP_LED_SCENE_BEDTIME] =
+        (struct mp_led_profile)LED_PROFILE(MP_LED_EFFECT_SOLID, 3, 8, 255, 48, 0, 255, 48, 0);
+    g_state.led_profiles[MP_LED_SCENE_MESSAGE] =
+        (struct mp_led_profile)LED_PROFILE(MP_LED_EFFECT_FADE, 35, 8, 0, 150, 255, 255, 255, 255);
+    g_state.led_profiles[MP_LED_SCENE_MUSIC] =
+        (struct mp_led_profile)LED_PROFILE(MP_LED_EFFECT_RAINBOW, 40, 12, 255, 0, 0, 0, 0, 255);
+    g_state.led_profiles[MP_LED_SCENE_DAYTIME] =
+        (struct mp_led_profile)LED_PROFILE(MP_LED_EFFECT_SOLID, 5, 8, 255, 220, 160, 255, 220, 160);
+    g_state.led_profiles[MP_LED_SCENE_STORIES] =
+        (struct mp_led_profile)LED_PROFILE(MP_LED_EFFECT_FADE, 15, 8, 125, 45, 255, 0, 90, 255);
+    g_state.led_profiles[MP_LED_SCENE_TOUCH] =
+        (struct mp_led_profile)LED_PROFILE(MP_LED_EFFECT_FADE, 60, 2, 255, 255, 255, 0, 0, 0);
+    g_state.led_settings =
+        (struct mp_led_global_settings){1, 100, 100, 65, 80, 0, 15, 1, 60, 255, 255, 255};
+    g_state.led_bedtime_fade_active = 0;
+    g_state.led_preview_scene = -1;
+    g_state.led_preview_until = 0;
+    g_state.led_preview_bypass_master = 0;
+    g_state.led_preview_raw_output = 0;
+    memset(&g_state.led_preview_profile, 0, sizeof(g_state.led_preview_profile));
+    for (int i = 0; i < MAX_ALARMS; i++) {
+        g_state.alarms[i].enabled = 0;
+        g_state.alarms[i].hour = 7;
+        g_state.alarms[i].min = 0;
+        g_state.alarms[i].weekdays = 0x7F;
+        g_state.alarms[i].start_volume = 20;
+        g_state.alarms[i].end_volume = 80;
+        g_state.alarms[i].last_fired_date = 0;
+        g_state.alarms[i].music_file[0] = '\0';
+    }
 }
 
 
 #define CONFIG_INT_FIELDS(X) \
     X("global_volume", g_state.global_volume, "%d") \
+    X("story_mode_enabled", g_state.story_mode_enabled, "%d") \
+    X("story_volume", g_state.story_volume, "%d") \
+    X("show_song_metadata", g_state.show_song_metadata, "%d") \
     X("bedtime_enabled", g_state.bedtime_enabled, "%d") \
     X("bedtime_start_hour", g_state.bedtime_start_hour, "%02d") \
     X("bedtime_start_min", g_state.bedtime_start_min, "%02d") \
     X("bedtime_end_hour", g_state.bedtime_end_hour, "%02d") \
     X("bedtime_end_min", g_state.bedtime_end_min, "%02d") \
     X("bedtime_dim_percent", g_state.bedtime_dim_percent, "%d") \
-    X("weather_warning_chime_enabled", g_state.weather_warning_chime_enabled, "%d") \
-    X("weather_warning_chime_during_bedtime", g_state.weather_warning_chime_during_bedtime, "%d") \
+    X("bedtime_music_enabled", g_state.bedtime_music_enabled, "%d") \
     X("oled_font", g_state.oled_font, "%d") \
     X("oled_font_size", g_state.oled_font_size, "%d") \
-    X("font_policy_version", g_state.font_policy_version, "%d") \
     X("clock_24h_mode", g_state.clock_24h_mode, "%d") \
     X("oled_color", g_state.oled_color, "%d") \
-    X("alarm_replay_guard_migrated", g_state.alarm_replay_guard_migrated, "%d")
+    X("alarm_replay_guard_migrated", g_state.alarm_replay_guard_migrated, "%d") \
+    X("led_enabled", g_state.led_settings.enabled, "%d") \
+    X("led_max_brightness", g_state.led_settings.max_brightness, "%d") \
+    X("led_red_gain", g_state.led_settings.red_gain, "%d") \
+    X("led_green_gain", g_state.led_settings.green_gain, "%d") \
+    X("led_blue_gain", g_state.led_settings.blue_gain, "%d") \
+    X("led_idle_off", g_state.led_settings.idle_off, "%d") \
+    X("led_bedtime_fade_minutes", g_state.led_settings.bedtime_fade_minutes, "%d") \
+    X("led_touch_blink_enabled", g_state.led_settings.touch_blink_enabled, "%d") \
+    X("led_touch_blink_brightness", g_state.led_settings.touch_blink_brightness, "%d") \
+    X("led_touch_blink_red", g_state.led_settings.touch_blink_red, "%d") \
+    X("led_touch_blink_green", g_state.led_settings.touch_blink_green, "%d") \
+    X("led_touch_blink_blue", g_state.led_settings.touch_blink_blue, "%d")
 
 #define CONFIG_STRING_FIELDS(X) \
     X("clock_name", g_state.clock_name, sizeof(g_state.clock_name)) \
-    X("oled_font_file", g_state.oled_font_file, sizeof(g_state.oled_font_file)) \
-    X("inside_font_file", g_state.inside_font_file, sizeof(g_state.inside_font_file))
+    X("story_message", g_state.story_message, sizeof(g_state.story_message)) \
+    X("oled_font_file", g_state.oled_font_file, sizeof(g_state.oled_font_file))
 
 #define CONFIG_ALARM_INT_FIELDS(X) \
     for (int i = 0; i < MAX_ALARMS; i++) { \
@@ -1006,6 +953,69 @@ static void reset_persistent_state_locked(void) {
         X(i, "music_file", g_state.alarms[i].music_file, sizeof(g_state.alarms[i].music_file)) \
     }
 
+static const char *led_scene_config_key(enum mp_led_scene scene) {
+    switch (scene) {
+        case MP_LED_SCENE_ALARM: return "alarm";
+        case MP_LED_SCENE_BEDTIME: return "bedtime";
+        case MP_LED_SCENE_MESSAGE: return "message";
+        case MP_LED_SCENE_MUSIC: return "music";
+        case MP_LED_SCENE_DAYTIME: return "daytime";
+        case MP_LED_SCENE_STORIES: return "stories";
+        case MP_LED_SCENE_TOUCH: return "touch";
+        default: return "daytime";
+    }
+}
+
+static void sanitize_led_profile(struct mp_led_profile *profile) {
+    if (!profile) return;
+    if (profile->effect > MP_LED_EFFECT_RAINBOW) profile->effect = MP_LED_EFFECT_SOLID;
+    if (profile->brightness > 100) profile->brightness = 100;
+    if (profile->cycle_seconds < 2) profile->cycle_seconds =
+        profile->effect == MP_LED_EFFECT_RAINBOW ? 12 : 8;
+    if (profile->cycle_seconds > 60) profile->cycle_seconds = 60;
+    profile->reserved = 0;
+}
+
+static void sanitize_led_settings(struct mp_led_global_settings *settings) {
+    if (!settings) return;
+    settings->enabled = settings->enabled ? 1 : 0;
+    if (settings->max_brightness > 100) settings->max_brightness = 100;
+    if (settings->red_gain > 100) settings->red_gain = 100;
+    if (settings->green_gain > 100) settings->green_gain = 100;
+    if (settings->blue_gain > 100) settings->blue_gain = 100;
+    settings->idle_off = settings->idle_off ? 1 : 0;
+    if (settings->bedtime_fade_minutes > 120) settings->bedtime_fade_minutes = 120;
+    settings->touch_blink_enabled = settings->touch_blink_enabled ? 1 : 0;
+    if (settings->touch_blink_brightness > 100) settings->touch_blink_brightness = 100;
+}
+
+static int load_led_config_value(const char *key, const char *val) {
+    char expected[96];
+    for (int i = 0; i < MP_LED_SCENE_COUNT; i++) {
+        struct mp_led_profile *profile = &g_state.led_profiles[i];
+        const char *name = led_scene_config_key((enum mp_led_scene)i);
+#define MATCH_LED_FIELD(suffix, target, maximum) \
+        do { \
+            snprintf(expected, sizeof(expected), "led_%s_%s", name, suffix); \
+            if (strcmp(key, expected) == 0) { \
+                target = (uint8_t)clamp_int(atoi(val), 0, maximum); \
+                return 1; \
+            } \
+        } while (0)
+        MATCH_LED_FIELD("effect", profile->effect, MP_LED_EFFECT_RAINBOW);
+        MATCH_LED_FIELD("brightness", profile->brightness, 100);
+        MATCH_LED_FIELD("cycle_seconds", profile->cycle_seconds, 60);
+        MATCH_LED_FIELD("red1", profile->red1, 255);
+        MATCH_LED_FIELD("green1", profile->green1, 255);
+        MATCH_LED_FIELD("blue1", profile->blue1, 255);
+        MATCH_LED_FIELD("red2", profile->red2, 255);
+        MATCH_LED_FIELD("green2", profile->green2, 255);
+        MATCH_LED_FIELD("blue2", profile->blue2, 255);
+#undef MATCH_LED_FIELD
+    }
+    return 0;
+}
+
 static void save_config(void) {
     ensure_dir(CONFIG_DIR);
 
@@ -1016,7 +1026,6 @@ static void save_config(void) {
     if (!f) return;
 
     pthread_mutex_lock(&g_state.lock);
-fprintf(f, "last_successful_alarm=%lld\n", g_state.last_successful_alarm);
 #define SAVE_CONFIG_INT(cfg_key, field, fmt) fprintf(f, cfg_key "=" fmt "\n", field);
     CONFIG_INT_FIELDS(SAVE_CONFIG_INT)
 #undef SAVE_CONFIG_INT
@@ -1040,6 +1049,33 @@ fprintf(f, "last_successful_alarm=%lld\n", g_state.last_successful_alarm);
     } while (0);
     CONFIG_STRING_FIELDS(SAVE_CONFIG_STRING)
 #undef SAVE_CONFIG_STRING
+    for (int i = 0; i < MP_LED_SCENE_COUNT; i++) {
+        const struct mp_led_profile *profile = &g_state.led_profiles[i];
+        const char *name = led_scene_config_key((enum mp_led_scene)i);
+        fprintf(f, "led_%s_effect=%u\n", name, profile->effect);
+        fprintf(f, "led_%s_brightness=%u\n", name, profile->brightness);
+        fprintf(f, "led_%s_cycle_seconds=%u\n", name, profile->cycle_seconds);
+        fprintf(f, "led_%s_red1=%u\n", name, profile->red1);
+        fprintf(f, "led_%s_green1=%u\n", name, profile->green1);
+        fprintf(f, "led_%s_blue1=%u\n", name, profile->blue1);
+        fprintf(f, "led_%s_red2=%u\n", name, profile->red2);
+        fprintf(f, "led_%s_green2=%u\n", name, profile->green2);
+        fprintf(f, "led_%s_blue2=%u\n", name, profile->blue2);
+    }
+    fprintf(f, "last_successful_alarm=%lld\n", g_state.last_successful_alarm);
+    fprintf(f, "pending_message_at=%lld\n", (long long)g_state.pending_message_at);
+    fprintf(f, "pending_message_image_bedtime=%d\n",
+            g_state.pending_message_image_bedtime ? 1 : 0);
+    fprintf(f, "pending_message_notification_sound=%d\n",
+            g_state.pending_message_notification_sound ? 1 : 0);
+    {
+        char enc_image[sizeof(g_state.pending_message_image_file) * 3];
+        char enc_text[sizeof(g_state.pending_message_text) * 3];
+        config_encode_to_buffer(enc_image, sizeof(enc_image), g_state.pending_message_image_file);
+        config_encode_to_buffer(enc_text, sizeof(enc_text), g_state.pending_message_text);
+        fprintf(f, "pending_message_image_file=%s\n", enc_image);
+        fprintf(f, "pending_message_text=%s\n", enc_text);
+    }
     pthread_mutex_unlock(&g_state.lock);
 
     int ok = 1;
@@ -1048,16 +1084,7 @@ fprintf(f, "last_successful_alarm=%lld\n", g_state.last_successful_alarm);
     if (fclose(f) != 0) ok = 0;
 
     if (ok) {
-        if (rename(tmp_path, CONFIG_FILE) != 0) {
-            unlink(tmp_path);
-        } else {
-            /* Make the atomic rename durable before alarm audio starts. */
-            int dir_fd = open(CONFIG_DIR, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-            if (dir_fd >= 0) {
-                (void)fsync(dir_fd);
-                close(dir_fd);
-            }
-        }
+        if (rename(tmp_path, CONFIG_FILE) != 0) unlink(tmp_path);
     } else {
         unlink(tmp_path);
     }
@@ -1076,14 +1103,39 @@ static void load_config(void) {
         char *val = eq + 1;
         val[strcspn(val, "\r\n")] = '\0';
 
-        int matched = 0;
+        int matched = load_led_config_value(key, val);
         char tmp_key[128];
-        if (strcmp(key, "last_successful_alarm") == 0) {
+        if (!matched && strcmp(key, "last_successful_alarm") == 0) {
             char *end = NULL;
             errno = 0;
             long long parsed = strtoll(val, &end, 10);
-            if (!errno && end != val && *end == '\0' && parsed >= 0)
+            if (!errno && end != val && *end == '\0' && parsed > 0)
                 g_state.last_successful_alarm = parsed;
+            matched = 1;
+        } else if (strcmp(key, "pending_message_at") == 0) {
+            char *end = NULL;
+            errno = 0;
+            long long parsed = strtoll(val, &end, 10);
+            if (!errno && end != val && *end == '\0' && parsed > 0)
+                g_state.pending_message_at = (time_t)parsed;
+            matched = 1;
+        } else if (strcmp(key, "pending_message_image_bedtime") == 0) {
+            g_state.pending_message_image_bedtime = atoi(val) ? 1 : 0;
+            matched = 1;
+        } else if (strcmp(key, "pending_message_notification_sound") == 0) {
+            g_state.pending_message_notification_sound = atoi(val) ? 1 : 0;
+            matched = 1;
+        } else if (strcmp(key, "pending_message_image_file") == 0) {
+            char decoded[384];
+            safe_str(decoded, sizeof(decoded), val);
+            config_decode_inplace(decoded);
+            safe_str(g_state.pending_message_image_file, sizeof(g_state.pending_message_image_file), decoded);
+            matched = 1;
+        } else if (strcmp(key, "pending_message_text") == 0) {
+            char decoded[768];
+            safe_str(decoded, sizeof(decoded), val);
+            config_decode_inplace(decoded);
+            safe_str(g_state.pending_message_text, sizeof(g_state.pending_message_text), decoded);
             matched = 1;
         }
 #define LOAD_CONFIG_ALARM_INT(idx, field_str, field, fmt, conversion) \
@@ -1136,18 +1188,25 @@ static void load_config(void) {
     fclose(f);
 
     g_state.global_volume = clamp_int(g_state.global_volume, 0, 100);
+    g_state.story_mode_enabled = g_state.story_mode_enabled ? 1 : 0;
+    g_state.story_volume = clamp_int(g_state.story_volume, 0, 100);
+    sanitize_message_text(g_state.story_message, sizeof(g_state.story_message));
+    if (!g_state.story_message[0]) safe_str(g_state.story_message, sizeof(g_state.story_message), "STORY MODE!");
+    g_state.show_song_metadata = g_state.show_song_metadata ? 1 : 0;
     g_state.bedtime_enabled = g_state.bedtime_enabled ? 1 : 0;
     g_state.bedtime_start_hour = clamp_int(g_state.bedtime_start_hour, 0, 23);
     g_state.bedtime_start_min = clamp_int(g_state.bedtime_start_min, 0, 59);
     g_state.bedtime_end_hour = clamp_int(g_state.bedtime_end_hour, 0, 23);
     g_state.bedtime_end_min = clamp_int(g_state.bedtime_end_min, 0, 59);
     g_state.bedtime_dim_percent = clamp_int(g_state.bedtime_dim_percent, 0, 100);
-    g_state.weather_warning_chime_enabled = g_state.weather_warning_chime_enabled ? 1 : 0;
-    g_state.weather_warning_chime_during_bedtime = g_state.weather_warning_chime_during_bedtime ? 1 : 0;
-    g_state.clock_24h_mode = g_state.clock_24h_mode ? 1 : 0;
-    g_state.oled_color = clamp_int(g_state.oled_color, MP_OLED_COLOR_YELLOW, MP_OLED_COLOR_WHITE);
+    g_state.bedtime_music_enabled = g_state.bedtime_music_enabled ? 1 : 0;
     if (g_state.last_successful_alarm < 0) g_state.last_successful_alarm = 0;
     g_state.alarm_replay_guard_migrated = g_state.alarm_replay_guard_migrated ? 1 : 0;
+    g_state.clock_24h_mode = g_state.clock_24h_mode ? 1 : 0;
+    g_state.oled_color = clamp_int(g_state.oled_color, MP_OLED_COLOR_YELLOW, MP_OLED_COLOR_WHITE);
+    for (int i = 0; i < MP_LED_SCENE_COUNT; i++)
+        sanitize_led_profile(&g_state.led_profiles[i]);
+    sanitize_led_settings(&g_state.led_settings);
 
     for (int i = 0; i < MAX_ALARMS; i++) {
         struct alarm_slot *a = &g_state.alarms[i];
@@ -1165,17 +1224,45 @@ static void load_config(void) {
         }
     }
 
-    sanitize_clock_name(g_state.clock_name);
-    if (g_state.oled_font < 0 || g_state.oled_font > LEGACY_AUTOMATIC_FONT_ID)
-        g_state.oled_font = 0;
-    if (g_state.oled_font_size < 18 || g_state.oled_font_size > 54) g_state.oled_font_size = 48;
-    if (g_state.inside_font_file[0]) {
-        char path[MP_SYSTEM_FONT_PATH_MAX];
-        make_font_path(g_state.inside_font_file, path, sizeof(path));
-        if (!path[0] || access(path, R_OK) != 0) g_state.inside_font_file[0] = '\0';
+    time_t now = time(NULL);
+    if (g_state.pending_message_at > now + (time_t)(30 * 24 * 60 * 60)) {
+        g_state.pending_message_at = 0;
+        g_state.pending_message_image_file[0] = '\0';
+        g_state.pending_message_image_bedtime = 0;
+        g_state.pending_message_notification_sound = 0;
+        g_state.pending_message_text[0] = '\0';
+    } else if (g_state.pending_message_at > 0) {
+        g_state.pending_message_image_bedtime = g_state.pending_message_image_bedtime ? 1 : 0;
+        g_state.pending_message_notification_sound = g_state.pending_message_notification_sound ? 1 : 0;
+        int pending_image_ok = 0;
+        if (safe_image_filename(g_state.pending_message_image_file)) {
+            char pending_path[512];
+            pending_image_ok = make_image_path_by_file(
+                g_state.pending_message_image_file,
+                g_state.pending_message_image_bedtime,
+                pending_path, sizeof(pending_path)) == 0 &&
+                access(pending_path, R_OK) == 0;
+        }
+        if (!pending_image_ok)
+            g_state.pending_message_image_file[0] = '\0';
+        sanitize_message_text(g_state.pending_message_text, sizeof(g_state.pending_message_text));
+        if (!g_state.pending_message_text[0] && !pending_image_ok) {
+            g_state.pending_message_at = 0;
+            g_state.pending_message_image_bedtime = 0;
+            g_state.pending_message_notification_sound = 0;
+        }
+    } else {
+        g_state.pending_message_image_file[0] = '\0';
+        g_state.pending_message_image_bedtime = 0;
+        g_state.pending_message_notification_sound = 0;
+        g_state.pending_message_text[0] = '\0';
     }
-}
 
+    sanitize_clock_name(g_state.clock_name);
+    if (g_state.oled_font < 0 || g_state.oled_font > SYSTEM_DEFAULT_FONT_ID)
+        g_state.oled_font = SYSTEM_DEFAULT_FONT_ID;
+    if (g_state.oled_font_size < 18 || g_state.oled_font_size > 54) g_state.oled_font_size = 48;
+}
 
 static int migrate_alarm_last_fired_dates(void) {
     if (g_state.alarm_replay_guard_migrated) return 0;
@@ -1195,8 +1282,9 @@ static int migrate_alarm_last_fired_dates(void) {
         struct alarm_slot *a = &g_state.alarms[i];
         int weekday_ok = (a->weekdays & (1 << alarm_tm.tm_wday)) != 0;
         if (a->last_fired_date == 0 && weekday_ok &&
-            a->hour == alarm_tm.tm_hour && a->min == alarm_tm.tm_min)
+            a->hour == alarm_tm.tm_hour && a->min == alarm_tm.tm_min) {
             a->last_fired_date = date_key;
+        }
     }
     pthread_mutex_unlock(&g_state.lock);
     return 1;
@@ -1346,6 +1434,123 @@ static int is_bedtime_now(void) {
     return bedtime_enabled && time_in_window_minutes(now_min, sh * 60 + sm, eh * 60 + em);
 }
 
+static void update_led_scene(void) {
+    time_t now = time(NULL);
+    enum mp_led_scene scene = MP_LED_SCENE_DAYTIME;
+    struct mp_led_profile profile;
+    struct mp_led_profile preview_profile;
+    struct mp_led_profile daytime_profile;
+    struct mp_led_profile bedtime_profile;
+    struct mp_led_global_settings settings;
+    int preview_scene = -1;
+    int preview_active = 0;
+    int preview_bypass_master = 0;
+    int preview_raw_output = 0;
+    int alarm_active;
+    int display_mode;
+    time_t message_until;
+    int story_playing;
+    int audio_playing;
+    int bedtime_enabled;
+    int bedtime_start_hour;
+    int bedtime_start_min;
+    int touch_ok;
+    int touch_pressed;
+
+    pthread_mutex_lock(&g_state.lock);
+    if (g_state.led_preview_until > 0 && g_state.led_preview_until <= now) {
+        g_state.led_preview_until = 0;
+        g_state.led_preview_scene = -1;
+        g_state.led_preview_bypass_master = 0;
+        g_state.led_preview_raw_output = 0;
+    }
+    if (g_state.led_preview_until > now &&
+        g_state.led_preview_scene >= 0 &&
+        g_state.led_preview_scene < MP_LED_SCENE_COUNT) {
+        preview_scene = g_state.led_preview_scene;
+        preview_profile = g_state.led_preview_profile;
+        preview_bypass_master = g_state.led_preview_bypass_master;
+        preview_raw_output = g_state.led_preview_raw_output;
+        preview_active = 1;
+    }
+    alarm_active = g_state.alarm_active;
+    display_mode = g_state.display_mode;
+    message_until = g_state.message_until;
+    story_playing = g_state.story_playing;
+    audio_playing = g_state.audio_playing;
+    bedtime_enabled = g_state.bedtime_enabled;
+    bedtime_start_hour = g_state.bedtime_start_hour;
+    bedtime_start_min = g_state.bedtime_start_min;
+    daytime_profile = g_state.led_profiles[MP_LED_SCENE_DAYTIME];
+    bedtime_profile = g_state.led_profiles[MP_LED_SCENE_BEDTIME];
+    settings = g_state.led_settings;
+    g_state.led_bedtime_fade_active = 0;
+    pthread_mutex_unlock(&g_state.lock);
+    touch_get_state(&touch_ok, &touch_pressed);
+
+    /* Touch feedback is immediate. Alarm still wins once the press is released. */
+    if (touch_ok && touch_pressed && settings.touch_blink_enabled) {
+        scene = MP_LED_SCENE_TOUCH;
+        profile = (struct mp_led_profile)LED_PROFILE(
+            MP_LED_EFFECT_FADE, settings.touch_blink_brightness, 2,
+            settings.touch_blink_red, settings.touch_blink_green, settings.touch_blink_blue,
+            0, 0, 0);
+    } else if (alarm_active) {
+        scene = MP_LED_SCENE_ALARM;
+        pthread_mutex_lock(&g_state.lock);
+        profile = g_state.led_profiles[scene];
+        pthread_mutex_unlock(&g_state.lock);
+    } else if (preview_active) {
+        scene = (enum mp_led_scene)preview_scene;
+        profile = preview_profile;
+    } else {
+        if (display_mode == 2 && message_until > now) scene = MP_LED_SCENE_MESSAGE;
+        else if (story_playing) scene = MP_LED_SCENE_STORIES;
+        else if (audio_playing) scene = MP_LED_SCENE_MUSIC;
+        else if (is_bedtime_now()) scene = MP_LED_SCENE_BEDTIME;
+        else scene = MP_LED_SCENE_DAYTIME;
+
+        pthread_mutex_lock(&g_state.lock);
+        profile = g_state.led_profiles[scene];
+        pthread_mutex_unlock(&g_state.lock);
+
+        if (scene == MP_LED_SCENE_DAYTIME && settings.idle_off) {
+            profile.brightness = 0;
+        } else if (scene == MP_LED_SCENE_DAYTIME && bedtime_enabled &&
+                   settings.bedtime_fade_minutes > 0) {
+            struct tm tmv;
+            localtime_r(&now, &tmv);
+            int current_minute = tmv.tm_hour * 60 + tmv.tm_min;
+            int start_minute = bedtime_start_hour * 60 + bedtime_start_min;
+            int until_start = (start_minute - current_minute + 1440) % 1440;
+            int fade_minutes = settings.bedtime_fade_minutes;
+            if (until_start > 0 && until_start <= fade_minutes) {
+                int elapsed = fade_minutes - until_start;
+                int blended = ((int)daytime_profile.brightness * (fade_minutes - elapsed) +
+                               (int)bedtime_profile.brightness * elapsed + fade_minutes / 2) /
+                              fade_minutes;
+                profile.brightness = (uint8_t)clamp_int(blended, 0, 100);
+                pthread_mutex_lock(&g_state.lock);
+                g_state.led_bedtime_fade_active = 1;
+                pthread_mutex_unlock(&g_state.lock);
+            }
+        }
+    }
+
+    sanitize_led_profile(&profile);
+    sanitize_led_settings(&settings);
+    if (preview_active && preview_bypass_master) settings.enabled = 1;
+    if (preview_active && preview_raw_output) {
+        settings.enabled = 1;
+        settings.max_brightness = 100;
+        settings.red_gain = 100;
+        settings.green_gain = 100;
+        settings.blue_gain = 100;
+    }
+    mp_led_set_global(&settings);
+    mp_led_set(scene, &profile);
+}
+
 static void oled_clear_fb(uint8_t gray4) {
     gray4 &= 0x0F;
     memset(oled_draw_fb(), (gray4 << 4) | gray4, OLED_FB_BYTES);
@@ -1367,7 +1572,54 @@ static uint8_t oled_get_px(int x, int y) {
     if (x < 0 || y < 0 || x >= OLED_W || y >= OLED_H) return 0;
     const uint8_t *fb = oled_draw_fb();
     size_t idx = (size_t)(y * OLED_W + x) / 2;
-    return (x & 1) == 0 ? (uint8_t)(fb[idx] >> 4) : (uint8_t)(fb[idx] & 0x0F);
+    if ((x & 1) == 0) return (fb[idx] >> 4) & 0x0F;
+    return fb[idx] & 0x0F;
+}
+
+struct oled_visible_bounds {
+    int left;
+    int top;
+    int right;
+    int bottom;
+};
+
+static int oled_find_visible_bounds(int x0, int y0, int x1, int y1,
+                                    struct oled_visible_bounds *bounds) {
+    if (!bounds) return -1;
+    x0 = clamp_int(x0, 0, OLED_W - 1);
+    x1 = clamp_int(x1, 0, OLED_W - 1);
+    y0 = clamp_int(y0, 0, OLED_H - 1);
+    y1 = clamp_int(y1, 0, OLED_H - 1);
+    if (x1 < x0 || y1 < y0) return -1;
+
+    int left = OLED_W;
+    int top = OLED_H;
+    int right = -1;
+    int bottom = -1;
+    for (int y = y0; y <= y1; y++) {
+        for (int x = x0; x <= x1; x++) {
+            if (oled_get_px(x, y) == 0) continue;
+            if (x < left) left = x;
+            if (x > right) right = x;
+            if (y < top) top = y;
+            if (y > bottom) bottom = y;
+        }
+    }
+
+    if (right < left || bottom < top) return -1;
+    bounds->left = left;
+    bounds->top = top;
+    bounds->right = right;
+    bounds->bottom = bottom;
+    return 0;
+}
+
+static void draw_seconds_position_line(int second) {
+    int sec = clamp_int(second, 0, 59);
+    int gap_x = (sec * (OLED_W - 1)) / 59;
+    for (int x = 0; x < OLED_W; x++)
+        oled_set_px(x, CLOCK_SECONDS_LINE_Y,
+                    x == gap_x ? 0 : CLOCK_SECONDS_LINE_LEVEL);
 }
 
 /*
@@ -1381,6 +1633,72 @@ static uint8_t oled_get_px(int x, int y) {
  * Index:  linear 4-bit coverage from FreeType, 0..15
  * Value:  OLED-corrected 4-bit coverage, approx gamma 2.2
  */
+static const uint8_t oled_coverage_gamma_lut[16] = {
+    0, 0, 0, 1, 1, 2, 2, 3,
+    4, 5, 6, 8, 9, 11, 13, 15
+};
+
+static uint8_t oled_coverage_to_gray4(uint8_t coverage, uint8_t gray4);
+
+static void oled_blend_px(int x, int y, uint8_t coverage, uint8_t gray4) {
+    uint8_t v = oled_coverage_to_gray4(coverage, gray4);
+    if (v > oled_get_px(x, y)) oled_set_px(x, y, v);
+}
+
+static uint8_t ft_bitmap_coverage_at(const FT_Bitmap *bm, unsigned int row, unsigned int col) {
+    if (!bm || !bm->buffer || row >= bm->rows || col >= bm->width) return 0;
+
+    int pitch = bm->pitch;
+    const uint8_t *row_data;
+    if (pitch >= 0)
+        row_data = bm->buffer + (size_t)row * (size_t)pitch;
+    else
+        row_data = bm->buffer + (size_t)(bm->rows - 1u - row) * (size_t)(-pitch);
+
+    if (bm->pixel_mode == FT_PIXEL_MODE_GRAY) return row_data[col];
+    if (bm->pixel_mode == FT_PIXEL_MODE_MONO)
+        return (row_data[col >> 3] & (0x80u >> (col & 7u))) ? 255 : 0;
+    return 0;
+}
+
+/* Find the final bitmap column that survives OLED coverage quantization. */
+static int ft_bitmap_rightmost_visible_col(const FT_Bitmap *bm) {
+    if (!bm || !bm->buffer || bm->width == 0 || bm->rows == 0) return -1;
+
+    for (int col = (int)bm->width - 1; col >= 0; col--) {
+        for (unsigned int row = 0; row < bm->rows; row++) {
+            uint8_t coverage = ft_bitmap_coverage_at(bm, row, (unsigned int)col);
+            uint8_t cov4 = (uint8_t)(((int)coverage * 15 + 127) / 255);
+            if (oled_coverage_gamma_lut[cov4] != 0) return col;
+        }
+    }
+    return -1;
+}
+
+/* Find the first bitmap column that survives OLED coverage quantization. */
+static int ft_bitmap_leftmost_visible_col(const FT_Bitmap *bm) {
+    if (!bm || !bm->buffer || bm->width == 0 || bm->rows == 0) return -1;
+
+    for (unsigned int col = 0; col < bm->width; col++) {
+        for (unsigned int row = 0; row < bm->rows; row++) {
+            uint8_t coverage = ft_bitmap_coverage_at(bm, row, col);
+            uint8_t cov4 = (uint8_t)(((int)coverage * 15 + 127) / 255);
+            if (oled_coverage_gamma_lut[cov4] != 0) return (int)col;
+        }
+    }
+    return -1;
+}
+
+static uint8_t oled_coverage_to_gray4(uint8_t coverage, uint8_t gray4) {
+    if (coverage == 0 || (gray4 & 0x0F) == 0) return 0;
+
+    uint8_t cov4 = (uint8_t)(((int)coverage * 15 + 127) / 255);
+    uint8_t corrected = oled_coverage_gamma_lut[cov4];
+    if (corrected == 0) return 0;
+
+    return (uint8_t)(((int)corrected * (int)(gray4 & 0x0F) + 7) / 15);
+}
+
 static void oled_fill_rect(int x, int y, int w, int h, uint8_t gray4) {
     for (int yy = y; yy < y + h; yy++) {
         for (int xx = x; xx < x + w; xx++) {
@@ -1388,6 +1706,8 @@ static void oled_fill_rect(int x, int y, int w, int h, uint8_t gray4) {
         }
     }
 }
+
+
 
 static void oled_apply_brightness_to_buffer(uint8_t *buffer, size_t len, int brightness_percent) {
     if (!buffer || len == 0) return;
@@ -1463,7 +1783,9 @@ static int oled_flush_region_bytes(int byte_start, int byte_end, int row_start, 
         }
         pthread_mutex_unlock(&g_oled.preview_lock);
 
-        /* Keep direct partial writes synchronized with dirty comparison. */
+        /* Track the raw framebuffer bytes that are now represented on the
+           panel. This also keeps direct partial updates, such as the music
+           marquee footer, synchronized with the dirty-region comparator. */
         if (g_oled.prev_valid) {
             for (int y = 0; y < height; y++) {
                 memcpy(g_oled.prev_fb + ((size_t)(row_start + y) * OLED_ROW_BYTES) + byte_start,
@@ -1491,9 +1813,11 @@ static int oled_flush(void) {
 
     int row_min[OLED_H];
     int row_max[OLED_H];
+
     for (int y = 0; y < OLED_H; y++) {
         row_min[y] = OLED_ROW_BYTES;
         row_max[y] = -1;
+
         const uint8_t *cur = g_oled.fb + ((size_t)y * OLED_ROW_BYTES);
         const uint8_t *old = g_oled.prev_fb + ((size_t)y * OLED_ROW_BYTES);
         for (int bx = 0; bx < OLED_ROW_BYTES; bx++) {
@@ -1503,6 +1827,10 @@ static int oled_flush(void) {
         }
     }
 
+    /* Flush each contiguous dirty row band independently. A single bounding
+       rectangle made the blinking colon and seconds line span nearly the full
+       panel, rewriting unchanged image RAM every second. Separate bands keep
+       static artwork untouched while still allowing full redraws when needed. */
     int y = 0;
     while (y < OLED_H) {
         while (y < OLED_H && row_max[y] < row_min[y]) y++;
@@ -1512,11 +1840,17 @@ static int oled_flush(void) {
         int band_end = y;
         int band_min = row_min[y];
         int band_max = row_max[y];
+
         while (band_end + 1 < OLED_H &&
                row_max[band_end + 1] >= row_min[band_end + 1]) {
             int next_min = row_min[band_end + 1];
             int next_max = row_max[band_end + 1];
+
+            /* Merge vertically only when the byte ranges overlap or touch.
+               This prevents an unrelated seconds-line change from widening a
+               colon update into a rectangle that crosses static artwork. */
             if (next_min > band_max + 1 || next_max + 1 < band_min) break;
+
             band_end++;
             if (next_min < band_min) band_min = next_min;
             if (next_max > band_max) band_max = next_max;
@@ -1525,6 +1859,7 @@ static int oled_flush(void) {
         if (oled_flush_region_bytes(band_min, band_max,
                                     band_start, band_end) != 0)
             return -1;
+
         y = band_end + 1;
     }
 
@@ -1630,6 +1965,38 @@ static void oled_close(void) {
 }
 
 /* ---------------- Clock drawing ---------------- */
+
+static void draw_seg_digit(int x, int y, int w, int h, int t, int digit, uint8_t c) {
+    static const uint8_t segs[10] = {
+        0x3F, /* 0 abcdef */
+        0x06, /* 1 bc */
+        0x5B, /* 2 abged */
+        0x4F, /* 3 abgcd */
+        0x66, /* 4 fgbc */
+        0x6D, /* 5 afgcd */
+        0x7D, /* 6 afgcde */
+        0x07, /* 7 abc */
+        0x7F, /* 8 */
+        0x6F  /* 9 */
+    };
+    if (digit < 0 || digit > 9) return;
+    if (t < 1) t = 1;
+    uint8_t s = segs[digit];
+    int mid = y + h / 2;
+
+    if (s & 0x01) oled_fill_rect(x + t, y, w - 2 * t, t, c);              /* a */
+    if (s & 0x02) oled_fill_rect(x + w - t, y + t, t, h / 2 - t, c);      /* b */
+    if (s & 0x04) oled_fill_rect(x + w - t, mid, t, h / 2 - t, c);        /* c */
+    if (s & 0x08) oled_fill_rect(x + t, y + h - t, w - 2 * t, t, c);      /* d */
+    if (s & 0x10) oled_fill_rect(x, mid, t, h / 2 - t, c);                /* e */
+    if (s & 0x20) oled_fill_rect(x, y + t, t, h / 2 - t, c);              /* f */
+    if (s & 0x40) oled_fill_rect(x + t, mid - t / 2, w - 2 * t, t, c);    /* g */
+}
+
+static void draw_seg_colon(int x, int y, int dot, uint8_t c) {
+    oled_fill_rect(x, y + 17, dot, dot, c);
+    oled_fill_rect(x, y + 36, dot, dot, c);
+}
 
 static const uint8_t font5x7_digits[10][7] = {
     {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E}, /* 0 */
@@ -1804,7 +2171,6 @@ static int text5x7_width(const char *text, int scale) {
     return n > 0 ? n * 5 * scale + (n - 1) * scale : 0;
 }
 
-
 /* Return the visible 5x7 ink span, excluding blank trailing glyph columns. */
 static int text5x7_ink_width(const char *text) {
     if (!text || !*text) return 0;
@@ -1855,521 +2221,11 @@ static void draw_text5x7(int x, int y, int scale, const char *text, uint8_t c) {
     }
 }
 
-static void draw_char5x7_clipped(int x, int y, uint32_t cp, uint8_t c,
-                                 int clip_x0, int clip_x1) {
-    const uint8_t *glyph = font5x7_glyph(cp);
-    for (int row = 0; row < 7; row++) {
-        uint8_t bits = glyph[row];
-        for (int col = 0; col < 5; col++) {
-            int px = x + col;
-            if (px < clip_x0 || px >= clip_x1) continue;
-            if (bits & (1 << (4 - col))) oled_set_px(px, y + row, c);
-        }
-    }
-}
-
-static void draw_text5x7_clipped(int x, int y, const char *text, uint8_t c,
-                                 int clip_x0, int clip_x1) {
-    if (!text || clip_x1 <= clip_x0) return;
-    const unsigned char *cursor = (const unsigned char *)text;
-    while (*cursor) {
-        uint32_t cp = utf8_next_codepoint(&cursor);
-        if (cp >= 0x0300 && cp <= 0x036f) continue;
-        if (x >= clip_x1) break;
-        if (x + 5 > clip_x0) draw_char5x7_clipped(x, y, cp, c, clip_x0, clip_x1);
-        x += 6;
-    }
-}
-
-
-#define WEATHER_LEFT_X0 0
-#define WEATHER_LEFT_X1 102
-
-/*
- * Dashboard width allocation on the 256-pixel OLED:
- *   clock: 103 pixels (0..102), approximately 40%
- *   forecast panels: 51 pixels each, approximately 20% each
- *
- * The divider positions are exactly 51 pixels apart throughout the weather
- * area. A divider may occupy the edge pixel of the panel to its left; content
- * is inset from each edge, so no label, icon, or temperature touches it.
- */
-static const int weather_panel_x0[MP_WEATHER_FORECAST_SLOTS] = {103, 154, 205};
-static const int weather_panel_x1[MP_WEATHER_FORECAST_SLOTS] = {153, 204, 255};
-static const int weather_separators[] = {102, 153, 204};
-
-/*
- * The compact Weather location occupies Y=3..7. The clock time is centred
- * on the same Y axis as the 32-pixel Weather icons, whose centre is Y=28.
- *
- * Location:      Y=3..7
- * Time region:   Y=7..48
- * Seconds line:  Y=50
- * Date region:   Y=54..60
- */
-#define DASHBOARD_LOCATION_Y 3
-#define DASHBOARD_CLOCK_TIME_Y0 7
-#define DASHBOARD_CLOCK_TIME_Y1 48
-#define DASHBOARD_SECONDS_LINE_Y 50
-#define DASHBOARD_SECONDS_LINE_LEVEL 7
-#define DASHBOARD_SECONDS_LINE_CLEAR_PX 3 /* clear pixels inside each usable clock-panel edge */
-#define DASHBOARD_CLOCK_DATE_Y 54
-#define DASHBOARD_CLOCK_CONTENT_X0 (WEATHER_LEFT_X0 + 2)
-#define DASHBOARD_CLOCK_CONTENT_X1 (WEATHER_LEFT_X1 - 2)
-#define DASHBOARD_FOOTER_X0 2
-#define DASHBOARD_FOOTER_X1 100
-#define DASHBOARD_MARQUEE_SPEED_PX_PER_SEC 18u
-#define DASHBOARD_MARQUEE_GAP_PX 24
-#define DASHBOARD_MARQUEE_FRAME_US 75000u
-#define WEATHER_WARNING_MIN_DISPLAY_MS 12000u
-
-static int dashboard_clock_center_x(void) {
-    return (DASHBOARD_CLOCK_CONTENT_X0 + DASHBOARD_CLOCK_CONTENT_X1) / 2;
-}
-
-static void oled_draw_line(int x0, int y0, int x1, int y1, uint8_t c) {
-    int dx = abs(x1 - x0);
-    int sx = x0 < x1 ? 1 : -1;
-    int dy = -abs(y1 - y0);
-    int sy = y0 < y1 ? 1 : -1;
-    int err = dx + dy;
-
-    for (;;) {
-        oled_set_px(x0, y0, c);
-        if (x0 == x1 && y0 == y1) break;
-        int e2 = 2 * err;
-        if (e2 >= dy) {
-            err += dy;
-            x0 += sx;
-        }
-        if (e2 <= dx) {
-            err += dx;
-            y0 += sy;
-        }
-    }
-}
-
-static void draw_text5x7_centered(int x0, int x1, int y, const char *text, uint8_t c) {
-    int width = text5x7_width(text, 1);
-    int x = x0 + ((x1 - x0 + 1 - width) / 2);
-    draw_text5x7(x, y, 1, text, c);
-}
-
-static void draw_dashboard_seconds_position_line(int second) {
-    int sec = clamp_int(second, 0, 59);
-    /* X=102 is the first vertical Weather separator, so the usable clock panel is X=0..101. */
-    const int usable_x0 = WEATHER_LEFT_X0;
-    const int usable_x1 = WEATHER_LEFT_X1 - 1;
-    const int line_x0 = usable_x0 + DASHBOARD_SECONDS_LINE_CLEAR_PX;
-    const int line_x1 = usable_x1 - DASHBOARD_SECONDS_LINE_CLEAR_PX;
-    int gap_x = line_x0 + (sec * (line_x1 - line_x0)) / 59;
-
-    for (int x = line_x0; x <= line_x1; x++)
-        oled_set_px(x, DASHBOARD_SECONDS_LINE_Y,
-                    x == gap_x ? 0 : DASHBOARD_SECONDS_LINE_LEVEL);
-}
-
-static int weather_compact_glyph(char ch, uint8_t rows[5]) {
-    memset(rows, 0, 5);
-    switch (ch) {
-        case '0': { const uint8_t v[5] = {7,5,5,5,7}; memcpy(rows, v, 5); return 3; }
-        case '1': { const uint8_t v[5] = {2,6,2,2,7}; memcpy(rows, v, 5); return 3; }
-        case '2': { const uint8_t v[5] = {7,1,7,4,7}; memcpy(rows, v, 5); return 3; }
-        case '3': { const uint8_t v[5] = {7,1,7,1,7}; memcpy(rows, v, 5); return 3; }
-        case '4': { const uint8_t v[5] = {5,5,7,1,1}; memcpy(rows, v, 5); return 3; }
-        case '5': { const uint8_t v[5] = {7,4,7,1,7}; memcpy(rows, v, 5); return 3; }
-        case '6': { const uint8_t v[5] = {7,4,7,5,7}; memcpy(rows, v, 5); return 3; }
-        case '7': { const uint8_t v[5] = {7,1,1,2,2}; memcpy(rows, v, 5); return 3; }
-        case '8': { const uint8_t v[5] = {7,5,7,5,7}; memcpy(rows, v, 5); return 3; }
-        case '9': { const uint8_t v[5] = {7,5,7,1,7}; memcpy(rows, v, 5); return 3; }
-        case 'A': { const uint8_t v[5] = {2,5,7,5,5}; memcpy(rows, v, 5); return 3; }
-        case 'B': { const uint8_t v[5] = {6,5,6,5,6}; memcpy(rows, v, 5); return 3; }
-        case 'C': { const uint8_t v[5] = {7,4,4,4,7}; memcpy(rows, v, 5); return 3; }
-        case 'D': { const uint8_t v[5] = {6,5,5,5,6}; memcpy(rows, v, 5); return 3; }
-        case 'E': { const uint8_t v[5] = {7,4,6,4,7}; memcpy(rows, v, 5); return 3; }
-        case 'F': { const uint8_t v[5] = {7,4,6,4,4}; memcpy(rows, v, 5); return 3; }
-        case 'G': { const uint8_t v[5] = {7,4,5,5,7}; memcpy(rows, v, 5); return 3; }
-        case 'H': { const uint8_t v[5] = {5,5,7,5,5}; memcpy(rows, v, 5); return 3; }
-        case 'I': { const uint8_t v[5] = {7,2,2,2,7}; memcpy(rows, v, 5); return 3; }
-        case 'J': { const uint8_t v[5] = {1,1,1,5,7}; memcpy(rows, v, 5); return 3; }
-        case 'K': { const uint8_t v[5] = {5,5,6,5,5}; memcpy(rows, v, 5); return 3; }
-        case 'L': { const uint8_t v[5] = {4,4,4,4,7}; memcpy(rows, v, 5); return 3; }
-        case 'M': { const uint8_t v[5] = {5,7,7,5,5}; memcpy(rows, v, 5); return 3; }
-        case 'N': { const uint8_t v[5] = {5,7,7,7,5}; memcpy(rows, v, 5); return 3; }
-        case 'O': { const uint8_t v[5] = {7,5,5,5,7}; memcpy(rows, v, 5); return 3; }
-        case 'P': { const uint8_t v[5] = {6,5,6,4,4}; memcpy(rows, v, 5); return 3; }
-        case 'Q': { const uint8_t v[5] = {7,5,5,7,1}; memcpy(rows, v, 5); return 3; }
-        case 'R': { const uint8_t v[5] = {6,5,6,5,5}; memcpy(rows, v, 5); return 3; }
-        case 'S': { const uint8_t v[5] = {7,4,7,1,7}; memcpy(rows, v, 5); return 3; }
-        case 'T': { const uint8_t v[5] = {7,2,2,2,2}; memcpy(rows, v, 5); return 3; }
-        case 'U': { const uint8_t v[5] = {5,5,5,5,7}; memcpy(rows, v, 5); return 3; }
-        case 'V': { const uint8_t v[5] = {5,5,5,5,2}; memcpy(rows, v, 5); return 3; }
-        case 'W': { const uint8_t v[5] = {5,5,7,7,5}; memcpy(rows, v, 5); return 3; }
-        case 'X': { const uint8_t v[5] = {5,5,2,5,5}; memcpy(rows, v, 5); return 3; }
-        case 'Y': { const uint8_t v[5] = {5,5,2,2,2}; memcpy(rows, v, 5); return 3; }
-        case 'Z': { const uint8_t v[5] = {7,1,2,4,7}; memcpy(rows, v, 5); return 3; }
-        case '%': { const uint8_t v[5] = {5,1,2,4,5}; memcpy(rows, v, 5); return 3; }
-        case '-': { const uint8_t v[5] = {0,0,7,0,0}; memcpy(rows, v, 5); return 3; }
-        case '.': { const uint8_t v[5] = {0,0,0,0,1}; memcpy(rows, v, 5); return 1; }
-        case '^': { const uint8_t v[5] = {2,5,2,0,0}; memcpy(rows, v, 5); return 3; }
-        case '(': { const uint8_t v[5] = {1,2,2,2,1}; memcpy(rows, v, 5); return 2; }
-        case ')': { const uint8_t v[5] = {2,1,1,1,2}; memcpy(rows, v, 5); return 2; }
-        case ' ': return 1;
-        default: return 0;
-    }
-}
-
-static int weather_compact_text_width(const char *text) {
-    int width = 0;
-    if (!text) return 0;
-    for (const char *p = text; *p; p++) {
-        uint8_t rows[5];
-        int glyph_width = weather_compact_glyph(*p, rows);
-        if (glyph_width <= 0) continue;
-        width += glyph_width + 1;
-    }
-    return width > 0 ? width - 1 : 0;
-}
-
-/* Centre compact text by its illuminated pixels, not only its advance box. */
-static int weather_compact_text_optical_x(const char *text, int target_center_x) {
-    int pen_x = 0;
-    int lit_count = 0;
-    int lit_x_sum = 0;
-
-    if (!text || !*text) return target_center_x;
-
-    for (const char *p = text; *p; p++) {
-        uint8_t rows[5];
-        int glyph_width = weather_compact_glyph(*p, rows);
-        if (glyph_width <= 0) continue;
-
-        for (int row = 0; row < 5; row++) {
-            for (int col = 0; col < glyph_width; col++) {
-                if (rows[row] & (1u << (glyph_width - 1 - col))) {
-                    lit_x_sum += pen_x + col;
-                    lit_count++;
-                }
-            }
-        }
-        pen_x += glyph_width + 1;
-    }
-
-    if (lit_count == 0)
-        return target_center_x - (weather_compact_text_width(text) / 2);
-
-    int optical_center_x = (lit_x_sum + (lit_count / 2)) / lit_count;
-    return target_center_x - optical_center_x;
-}
-
-static void make_weather_location_label(const char *location, char *label, size_t label_size) {
-    if (!label || label_size == 0) return;
-    label[0] = '\0';
-    if (!location) return;
-
-    size_t used = 0;
-    int pending_space = 0;
-    for (const unsigned char *p = (const unsigned char *)location; *p; p++) {
-        if (*p == ',' || *p == ';' || *p == '/') break;
-        if (isalnum(*p)) {
-            if (pending_space && used > 0 && used + 1 < label_size) label[used++] = ' ';
-            pending_space = 0;
-            if (used + 1 >= label_size) break;
-            label[used++] = (char)toupper(*p);
-        } else if (*p == '-') {
-            if (used > 0 && used + 1 < label_size) label[used++] = '-';
-            pending_space = 0;
-        } else if (isspace(*p)) {
-            pending_space = 1;
-        }
-    }
-    while (used > 0 && (label[used - 1] == ' ' || label[used - 1] == '-')) used--;
-    label[used] = '\0';
-
-    const int max_width = WEATHER_LEFT_X1 - WEATHER_LEFT_X0 - 4;
-    while (used > 0 && weather_compact_text_width(label) > max_width) {
-        label[--used] = '\0';
-        while (used > 0 && label[used - 1] == ' ') label[--used] = '\0';
-    }
-}
-
-static void make_weather_header_label(const char *location, int alarm_on,
-                                      char *label, size_t label_size) {
-    static const char alarm_suffix[] = " - ALARM ON";
-    char location_label[64];
-    const int max_width = WEATHER_LEFT_X1 - WEATHER_LEFT_X0 - 4;
-
-    if (!label || label_size == 0) return;
-    make_weather_location_label(location, location_label, sizeof(location_label));
-
-    if (!alarm_on) {
-        safe_str(label, label_size, location_label);
-        return;
-    }
-
-    while (location_label[0]) {
-        snprintf(label, label_size, "%s%s", location_label, alarm_suffix);
-        if (weather_compact_text_width(label) <= max_width) return;
-
-        size_t used = strlen(location_label);
-        location_label[--used] = '\0';
-        while (used > 0 &&
-               (location_label[used - 1] == ' ' || location_label[used - 1] == '-'))
-            location_label[--used] = '\0';
-    }
-
-    safe_str(label, label_size, "ALARM ON");
-}
-
-static void draw_weather_compact_text(int x, int y, const char *text, uint8_t c) {
-    if (!text) return;
-    for (const char *p = text; *p; p++) {
-        uint8_t rows[5];
-        int glyph_width = weather_compact_glyph(*p, rows);
-        if (glyph_width <= 0) continue;
-        for (int row = 0; row < 5; row++) {
-            for (int col = 0; col < glyph_width; col++) {
-                if (rows[row] & (1u << (glyph_width - 1 - col)))
-                    oled_set_px(x + col, y + row, c);
-            }
-        }
-        x += glyph_width + 1;
-    }
-}
-
-static void draw_weather_compact_text_centered(
-    int x0,
-    int x1,
-    int y,
-    const char *text,
-    uint8_t c
-) {
-    if (!text) return;
-    int width = weather_compact_text_width(text);
-    int x = x0 + ((x1 - x0 + 1 - width) / 2);
-    draw_weather_compact_text(x, y, text, c);
-}
-
-static void draw_weather_compact_text_right_aligned(
-    int x1,
-    int y,
-    const char *text,
-    uint8_t c
-) {
-    if (!text) return;
-    int width = weather_compact_text_width(text);
-    draw_weather_compact_text(x1 - width + 1, y, text, c);
-}
-
-static void draw_weather_temperature_precip_centered(
-    int x0,
-    int x1,
-    int y,
-    int temperature_c,
-    int temperature_available,
-    int precipitation_probability_percent,
-    uint8_t c
-) {
-    char text[32];
-    int precip = clamp_int(precipitation_probability_percent, 0, 100);
-    if (temperature_available) {
-        if (precip > 0)
-            snprintf(text, sizeof(text), "%d^ (%d%%)", temperature_c, precip);
-        else
-            snprintf(text, sizeof(text), "%d^", temperature_c);
-    } else if (precip > 0) {
-        snprintf(text, sizeof(text), "--^ (%d%%)", precip);
-    } else {
-        snprintf(text, sizeof(text), "--^");
-    }
-
-    draw_weather_compact_text_centered(x0, x1, y, text, c);
-}
-
-/* Shared lower-row baseline keeps TODAY POP, OUTSIDE temperature,
-   forecast temperature, and INSIDE relative humidity level across panels. */
-#define WEATHER_PANEL_LOWER_ROW_Y 47
-#define WEATHER_TODAY_ROW_SPACING 15
-#define WEATHER_TODAY_HIGH_ROW_Y \
-    (WEATHER_PANEL_LOWER_ROW_Y - WEATHER_TODAY_ROW_SPACING)
-#define WEATHER_TODAY_LOW_ROW_Y \
-    (WEATHER_TODAY_HIGH_ROW_Y - WEATHER_TODAY_ROW_SPACING)
-
-static void draw_weather_today_panel(
-    int x0,
-    int x1,
-    const struct weather_slot_state *slot
-) {
-    if (!slot) return;
-
-    char low_value[16];
-    char high_value[16];
-    char precipitation_value[16];
-    const int label_x = x0 + 5;
-    const int value_x1 = x1 - 5;
-
-    if (slot->low_temperature_available)
-        snprintf(low_value, sizeof(low_value), "%d^",
-                 slot->low_temperature_c);
-    else
-        snprintf(low_value, sizeof(low_value), "--^");
-
-    if (slot->high_temperature_available)
-        snprintf(high_value, sizeof(high_value), "%d^",
-                 slot->high_temperature_c);
-    else
-        snprintf(high_value, sizeof(high_value), "--^");
-
-    snprintf(precipitation_value, sizeof(precipitation_value), "%d%%",
-             clamp_int(slot->precipitation_probability_percent, 0, 100));
-
-    draw_weather_compact_text(label_x, WEATHER_TODAY_LOW_ROW_Y, "L", 13);
-    draw_weather_compact_text_right_aligned(
-        value_x1, WEATHER_TODAY_LOW_ROW_Y, low_value, 13);
-    draw_weather_compact_text(label_x, WEATHER_TODAY_HIGH_ROW_Y, "H", 13);
-    draw_weather_compact_text_right_aligned(
-        value_x1, WEATHER_TODAY_HIGH_ROW_Y, high_value, 13);
-    draw_weather_compact_text(label_x, WEATHER_PANEL_LOWER_ROW_Y, "POP", 11);
-    draw_weather_compact_text_right_aligned(
-        value_x1, WEATHER_PANEL_LOWER_ROW_Y, precipitation_value, 11);
-}
-
-
-
-#define WEATHER_ICON_ASSET_SIZE 32
-#define WEATHER_ICON_CENTER_Y 28
-#define WEATHER_ICON_ASSET_BYTES ((WEATHER_ICON_ASSET_SIZE * WEATHER_ICON_ASSET_SIZE) / 2)
-#define WEATHER_ICON_ASSET_DIR "/run/mk-piclock/weather-icons"
-
-static int load_grayscale_icon_asset(const char *path, uint8_t *raw, size_t raw_size) {
-    if (!path || !*path || !raw || raw_size != WEATHER_ICON_ASSET_BYTES) return -1;
-
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return -1;
-
-    size_t used = 0;
-    while (used < raw_size) {
-        ssize_t count = read(fd, raw + used, raw_size - used);
-        if (count < 0) {
-            if (errno == EINTR) continue;
-            close(fd);
-            return -1;
-        }
-        if (count == 0) break;
-        used += (size_t)count;
-    }
-
-    unsigned char extra = 0;
-    ssize_t trailing = read(fd, &extra, 1);
-    close(fd);
-    if (used != raw_size || trailing != 0) return -1;
-
-    for (size_t i = 0; i < raw_size; i++) {
-        uint8_t high = (uint8_t)(raw[i] >> 4);
-        uint8_t low = (uint8_t)(raw[i] & 0x0f);
-        if (!((high == 0 || high == 5 || high == 10 || high == 15) &&
-              (low == 0 || low == 5 || low == 10 || low == 15)))
-            return -1;
-    }
-    return 0;
-}
-
-static int draw_grayscale_icon_asset(const char *path, int cx, int cy) {
-    uint8_t raw[WEATHER_ICON_ASSET_BYTES];
-    if (load_grayscale_icon_asset(path, raw, sizeof(raw)) != 0) return -1;
-
-    int x0 = cx - (WEATHER_ICON_ASSET_SIZE / 2);
-    int y0 = cy - (WEATHER_ICON_ASSET_SIZE / 2);
-    for (int y = 0; y < WEATHER_ICON_ASSET_SIZE; y++) {
-        for (int x = 0; x < WEATHER_ICON_ASSET_SIZE; x++) {
-            size_t pixel = (size_t)y * WEATHER_ICON_ASSET_SIZE + (size_t)x;
-            uint8_t packed = raw[pixel / 2];
-            uint8_t level = (pixel & 1u) ? (uint8_t)(packed & 0x0f)
-                                         : (uint8_t)(packed >> 4);
-            if (level != 0) oled_set_px(x0 + x, y0 + y, level);
-        }
-    }
-    return 0;
-}
-
-static int draw_weather_icon_asset(int slot_index, int cx, int cy) {
-    if (slot_index < 0 || slot_index >= MP_WEATHER_FORECAST_SLOTS) return -1;
-    char path[160];
-    int written = snprintf(path, sizeof(path), WEATHER_ICON_ASSET_DIR "/slot%d.raw", slot_index);
-    if (written < 0 || (size_t)written >= sizeof(path)) return -1;
-    return draw_grayscale_icon_asset(path, cx, cy);
-}
-
-static void draw_weather_icon_missing(int cx, int cy) {
-    int x0 = cx - 10;
-    int y0 = cy - 12;
-    oled_draw_line(x0, y0, x0 + 20, y0, 10);
-    oled_draw_line(x0, y0 + 24, x0 + 20, y0 + 24, 10);
-    oled_draw_line(x0, y0, x0, y0 + 24, 10);
-    oled_draw_line(x0 + 20, y0, x0 + 20, y0 + 24, 10);
-    oled_draw_line(cx - 4, cy - 6, cx, cy - 9, 15);
-    oled_draw_line(cx, cy - 9, cx + 4, cy - 6, 15);
-    oled_draw_line(cx + 4, cy - 6, cx + 4, cy - 2, 15);
-    oled_draw_line(cx + 4, cy - 2, cx, cy + 2, 15);
-    oled_draw_line(cx, cy + 2, cx, cy + 5, 15);
-    oled_set_px(cx, cy + 9, 15);
-}
-
-
-static void weather_snapshot(struct weather_dashboard_snapshot *out) {
-    if (!out) return;
-    pthread_mutex_lock(&g_weather.lock);
-    safe_str(out->location, sizeof(out->location), g_weather.location);
-    out->warning_count = g_weather.warning_count;
-    memcpy(out->warning_descriptions, g_weather.warning_descriptions,
-           sizeof(out->warning_descriptions));
-    out->current_temperature_c = g_weather.current_temperature_c;
-    out->current_temperature_available = g_weather.current_temperature_available;
-    out->current_temperature_is_forecast = g_weather.current_temperature_is_forecast;
-    out->humidity_percent = g_weather.humidity_percent;
-    out->humidity_available = g_weather.humidity_available;
-    out->precipitation_probability_percent = g_weather.precipitation_probability_percent;
-    out->uv_index = g_weather.uv_index;
-    out->observed_at = g_weather.observed_at;
-    memcpy(out->slots, g_weather.slots, sizeof(out->slots));
-    pthread_mutex_unlock(&g_weather.lock);
-}
-
 
 static uint64_t monotonic_millis(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
-}
-
-static int dashboard_marquee_offset(int cycle_width, uint64_t started_ms) {
-    if (cycle_width <= 0) return 0;
-    uint64_t now_ms = monotonic_millis();
-    uint64_t elapsed = now_ms >= started_ms ? now_ms - started_ms : 0;
-    uint64_t pixels = (elapsed * DASHBOARD_MARQUEE_SPEED_PX_PER_SEC) / 1000u;
-    return (int)(pixels % (uint64_t)cycle_width);
-}
-
-static void draw_dashboard_marquee_line(const char *text, uint64_t started_ms) {
-    if (!text || !*text) return;
-
-    const int clip_x0 = DASHBOARD_FOOTER_X0;
-    const int clip_x1 = DASHBOARD_FOOTER_X1 + 1;
-    const int available = clip_x1 - clip_x0;
-    int width = text5x7_ink_width(text);
-    if (width <= 0) return;
-
-    if (width <= available) {
-        int x = clip_x0 + (available - width) / 2;
-        draw_text5x7_clipped(x, DASHBOARD_CLOCK_DATE_Y, text, 11, clip_x0, clip_x1);
-        return;
-    }
-
-    int cycle_width = width + DASHBOARD_MARQUEE_GAP_PX;
-    int x = clip_x0 - dashboard_marquee_offset(cycle_width, started_ms);
-    draw_text5x7_clipped(x, DASHBOARD_CLOCK_DATE_Y, text, 11, clip_x0, clip_x1);
-    x += cycle_width;
-    draw_text5x7_clipped(x, DASHBOARD_CLOCK_DATE_Y, text, 11, clip_x0, clip_x1);
 }
 
 static uint32_t utf8_next_codepoint(const unsigned char **cursor) {
@@ -2415,77 +2271,135 @@ static uint32_t utf8_next_codepoint(const unsigned char **cursor) {
     return cp;
 }
 
-
-static uint32_t oled_fold_metadata_codepoint(uint32_t cp) {
-    switch (cp) {
-        case 0x00c0: case 0x00c1: case 0x00c2: case 0x00c3: case 0x00c4: case 0x00c5: return 'A';
-        case 0x00e0: case 0x00e1: case 0x00e2: case 0x00e3: case 0x00e4: case 0x00e5: return 'a';
-        case 0x00c7: return 'C';
-        case 0x00e7: return 'c';
-        case 0x00c8: case 0x00c9: case 0x00ca: case 0x00cb: return 'E';
-        case 0x00e8: case 0x00e9: case 0x00ea: case 0x00eb: return 'e';
-        case 0x00cc: case 0x00cd: case 0x00ce: case 0x00cf: return 'I';
-        case 0x00ec: case 0x00ed: case 0x00ee: case 0x00ef: return 'i';
-        case 0x00d1: return 'N';
-        case 0x00f1: return 'n';
-        case 0x00d2: case 0x00d3: case 0x00d4: case 0x00d5: case 0x00d6: case 0x00d8: return 'O';
-        case 0x00f2: case 0x00f3: case 0x00f4: case 0x00f5: case 0x00f6: case 0x00f8: return 'o';
-        case 0x00d9: case 0x00da: case 0x00db: case 0x00dc: return 'U';
-        case 0x00f9: case 0x00fa: case 0x00fb: case 0x00fc: return 'u';
-        case 0x00dd: case 0x0178: return 'Y';
-        case 0x00fd: case 0x00ff: return 'y';
-        default: return cp;
+static void draw_char5x7_clipped(int x, int y, uint32_t cp, uint8_t c, int clip_x0, int clip_x1) {
+    const uint8_t *glyph = font5x7_glyph(cp);
+    for (int row = 0; row < 7; row++) {
+        uint8_t bits = glyph[row];
+        for (int col = 0; col < 5; col++) {
+            int px = x + col;
+            if (px < clip_x0 || px >= clip_x1) continue;
+            if (bits & (1 << (4 - col))) oled_set_px(px, y + row, c);
+        }
     }
 }
 
-static void oled_filter_metadata_text(const char *input, char *output, size_t output_len) {
-    if (!output || output_len == 0) return;
-    output[0] = '\0';
-    if (!input || !*input) return;
-
-    const unsigned char *cursor = (const unsigned char *)input;
-    size_t used = 0;
-    int previous_was_space = 1;
-
+static void draw_text5x7_clipped(int x, int y, const char *text, uint8_t c, int clip_x0, int clip_x1) {
+    if (!text || clip_x1 <= clip_x0) return;
+    const unsigned char *cursor = (const unsigned char *)text;
     while (*cursor) {
-        const unsigned char *start = cursor;
         uint32_t cp = utf8_next_codepoint(&cursor);
-
-        /* Combining marks have no standalone OLED glyph. */
         if (cp >= 0x0300 && cp <= 0x036f) continue;
-
-        /* Metadata is display-safe ASCII for common Latin accents.  Keep the
-         * raw/internal UTF-8 intact; only the OLED presentation is folded. */
-        uint32_t display_cp = oled_fold_metadata_codepoint(cp);
-        if (display_cp != cp) {
-            if (used + 1 >= output_len) break;
-            output[used++] = (char)display_cp;
-            previous_was_space = 0;
-            continue;
-        }
-
-        /* Malformed or unsupported code points would render as question marks. */
-        if (font5x7_glyph(cp) == font5x7_unknown) continue;
-
-        if (cp == ' ' || cp == 0x00a0) {
-            if (previous_was_space) continue;
-            if (used + 1 >= output_len) break;
-            output[used++] = ' ';
-            previous_was_space = 1;
-            continue;
-        }
-
-        size_t bytes = (size_t)(cursor - start);
-        if (bytes == 0 || used + bytes >= output_len) break;
-        memcpy(output + used, start, bytes);
-        used += bytes;
-        previous_was_space = 0;
+        if (x >= clip_x1) break;
+        if (x + 5 > clip_x0) draw_char5x7_clipped(x, y, cp, c, clip_x0, clip_x1);
+        x += 6;
     }
-
-    while (used > 0 && output[used - 1] == ' ') used--;
-    output[used] = '\0';
 }
 
+static int song_marquee_offset(int cycle_width, uint64_t started_ms) {
+    if (cycle_width <= 0) return 0;
+    uint64_t now_ms = monotonic_millis();
+    uint64_t elapsed = now_ms >= started_ms ? now_ms - started_ms : 0;
+    uint64_t pixels = (elapsed * SONG_SCROLL_SPEED_PX_PER_SEC) / 1000u;
+    return (int)(pixels % (uint64_t)cycle_width);
+}
+
+static void draw_song_metadata_line(const char *text, uint64_t started_ms,
+                                    int min_x, int right_pixel) {
+    if (!text || !*text) return;
+
+    int clip_x0 = clamp_int(min_x, 0, OLED_W - 3);
+    int clip_x1 = clamp_int(right_pixel + 1, clip_x0 + 1, OLED_W);
+    int available = right_pixel - clip_x0 + 1;
+    if (available <= 0) return;
+
+    int width = text5x7_ink_width(text);
+    if (width <= 0) return;
+    if (width <= available) {
+        draw_text5x7_clipped(right_pixel - width + 1, CLOCK_FOOTER_TEXT_Y, text, 11,
+                             clip_x0, clip_x1);
+        return;
+    }
+
+    int cycle_width = width + SONG_SCROLL_GAP_PX;
+    int x = right_pixel - width + 1 - song_marquee_offset(cycle_width, started_ms);
+    draw_text5x7_clipped(x, CLOCK_FOOTER_TEXT_Y, text, 11,
+                         clip_x0, clip_x1);
+    x += cycle_width;
+    draw_text5x7_clipped(x, CLOCK_FOOTER_TEXT_Y, text, 11,
+                         clip_x0, clip_x1);
+}
+
+static void draw_version_corner(void) {
+    char ver[48];
+    snprintf(ver, sizeof(ver), "v%s", APP_VERSION);
+    int w = text5x7_width(ver, 1);
+    draw_text5x7(OLED_W - w - 2, OLED_H - 8, 1, ver, 8);
+}
+
+
+static void format_footer_alarm_label(const struct alarm_slot alarms[MAX_ALARMS],
+                                      time_t now, int clock_24h_mode,
+                                      char *out, size_t out_len) {
+    if (!out || out_len == 0) return;
+    out[0] = '\0';
+
+    time_t next = next_alarm_time(alarms, now, NULL);
+    if (next <= 0) return;
+
+    struct tm tmv;
+    localtime_r(&next, &tmv);
+    char clock[24];
+    strftime(clock, sizeof(clock), clock_24h_mode ? "%H:%M" : "%I:%M%p", &tmv);
+    if (!clock_24h_mode && clock[0] == '0') memmove(clock, clock + 1, strlen(clock));
+    snprintf(out, out_len, "ALARM %s", clock);
+}
+
+static int draw_status_labels(const char *alarm_label, int alarm_active) {
+    const int y = CLOCK_FOOTER_TEXT_Y;
+    if (!alarm_label || !*alarm_label) return CLOCK_STATUS_TEXT_X;
+
+    const char *label = alarm_label;
+    int width = text5x7_width(label, 1);
+    draw_text5x7(CLOCK_STATUS_TEXT_X, y, 1, label, alarm_active ? 15 : 11);
+    return CLOCK_STATUS_TEXT_X + width + CLOCK_STATUS_CONTENT_GAP;
+}
+
+static void draw_startup_screen(void) {
+    char name[64];
+    pthread_mutex_lock(&g_state.lock);
+    safe_str(name, sizeof(name), g_state.clock_name);
+    pthread_mutex_unlock(&g_state.lock);
+    sanitize_clock_name(name);
+
+    char msg[96];
+    snprintf(msg, sizeof(msg), "Hi %s", name);
+
+    int scale = 3;
+    while (scale > 1 && text5x7_width(msg, scale) > OLED_W - 14) scale--;
+
+    int max_chars = (OLED_W - 14 + scale) / (6 * scale);
+    if (max_chars < 4) max_chars = 4;
+    if ((int)strlen(msg) > max_chars) {
+        if (max_chars > 3) {
+            msg[max_chars - 3] = '.';
+            msg[max_chars - 2] = '.';
+            msg[max_chars - 1] = '.';
+            msg[max_chars] = '\0';
+        } else {
+            msg[max_chars] = '\0';
+        }
+    }
+
+    oled_clear_fb(0);
+    int w = text5x7_width(msg, scale);
+    int x = (OLED_W - w) / 2;
+    if (x < 0) x = 0;
+    int y = (OLED_H - (7 * scale)) / 2 - 4;
+    if (y < 0) y = 0;
+    draw_text5x7(x, y, scale, msg, 15);
+    draw_version_corner();
+    oled_flush_full();
+}
 
 static void draw_pixel_digit(int x, int y, int sx, int sy, int digit, uint8_t c, int bold) {
     if (digit < 0 || digit > 9) return;
@@ -2574,6 +2488,7 @@ static int font_cache_ensure_locked(const char *font_file, const char *font_path
 }
 
 
+static int draw_clock_truetype_time_slotted_right_aligned(const char *font_file, int px_size, int hour, int minute, int right_pixel, int show_leading_zero, uint8_t colon_level);
 static int clock_colon_blink_phase(void) {
     /* Simple 1-second blink: one second on, one second off. */
     time_t now = time(NULL);
@@ -2586,967 +2501,1212 @@ static uint8_t clock_colon_blink_level(void) {
 }
 
 /*
-   Draw the main clock time on a fixed numeric grid.
-
-   Every numeric position uses the widest visible digit in the selected font.
-   Numeric ink is right-aligned inside those slots, while the colon is centred
-   in its own slot. In 12-hour mode, single-digit hours use a fixed H:MM grid;
-   two-digit and 24-hour times use a fixed HH:MM grid. The selected grid stays
-   centred and minute changes never move its origin.
-*/
-
-struct dashboard_clock_cell_metrics {
-    int digit_cell_w;
-    int colon_cell_w;
-    int gap;
-    int min_y;
-    int max_y;
-    int total_w;
-};
-
-static int dashboard_load_mono_glyph_locked(FT_Face face, unsigned char ch) {
-    if (!face) return -1;
-    if (FT_Load_Char(face, ch, FT_LOAD_DEFAULT | FT_LOAD_TARGET_MONO) != 0) return -1;
-    if (FT_Render_Glyph(face->glyph, FT_RENDER_MODE_MONO) != 0) return -1;
-    return 0;
-}
-
-static int dashboard_clock_metrics_locked(FT_Face face,
-                                          struct dashboard_clock_cell_metrics *metrics) {
-    if (!face || !metrics) return -1;
-
-    int max_digit_w = 0;
-    int colon_w = 0;
-    int min_y = 99999;
-    int max_y = -99999;
-
-    for (unsigned char ch = '0'; ch <= '9'; ch++) {
-        if (dashboard_load_mono_glyph_locked(face, ch) != 0) return -1;
-        FT_GlyphSlot glyph = face->glyph;
-        FT_Bitmap *bitmap = &glyph->bitmap;
-        if ((int)bitmap->width > max_digit_w) max_digit_w = (int)bitmap->width;
-        int y0 = -glyph->bitmap_top;
-        int y1 = y0 + (int)bitmap->rows;
-        if (y0 < min_y) min_y = y0;
-        if (y1 > max_y) max_y = y1;
-    }
-
-    if (dashboard_load_mono_glyph_locked(face, ':') != 0) return -1;
-    FT_GlyphSlot colon = face->glyph;
-    colon_w = (int)colon->bitmap.width;
-    int colon_y0 = -colon->bitmap_top;
-    int colon_y1 = colon_y0 + (int)colon->bitmap.rows;
-    if (colon_y0 < min_y) min_y = colon_y0;
-    if (colon_y1 > max_y) max_y = colon_y1;
-
-    if (max_digit_w <= 0 || colon_w <= 0 || max_y <= min_y) return -1;
-
-    metrics->digit_cell_w = max_digit_w + 2;
-    metrics->colon_cell_w = colon_w + 2;
-    metrics->gap = 1;
-    metrics->min_y = min_y;
-    metrics->max_y = max_y;
-    metrics->total_w = metrics->digit_cell_w * 4 + metrics->colon_cell_w + metrics->gap * 4;
-    return 0;
-}
-
-static void dashboard_draw_mono_glyph_locked(FT_Face face, unsigned char ch,
-                                             int cell_x, int cell_w,
-                                             int baseline_y, uint8_t level) {
-    if (!face || level == 0) return;
-    if (dashboard_load_mono_glyph_locked(face, ch) != 0) return;
-
-    FT_GlyphSlot glyph = face->glyph;
-    FT_Bitmap *bitmap = &glyph->bitmap;
-    int gx;
-    if (ch == ':')
-        gx = cell_x + (cell_w - (int)bitmap->width) / 2;
-    else
-        gx = cell_x + cell_w - 1 - (int)bitmap->width;
-    int gy = baseline_y - glyph->bitmap_top;
-    int pitch = bitmap->pitch;
-    int row_stride = pitch >= 0 ? pitch : -pitch;
-
-    for (unsigned int row = 0; row < bitmap->rows; row++) {
-        unsigned int source_row = pitch >= 0 ? row : bitmap->rows - 1u - row;
-        const unsigned char *row_data = bitmap->buffer + source_row * (unsigned int)row_stride;
-        for (unsigned int col = 0; col < bitmap->width; col++) {
-            if (row_data[col >> 3] & (0x80u >> (col & 7u)))
-                oled_set_px(gx + (int)col, gy + (int)row, level);
-        }
-    }
-}
-
-static int draw_dashboard_time_ttf_binary(const char *font_file, int upper_size,
-                                           const char *time_text,
-                                           int region_x0, int region_y0,
-                                           int region_x1, int region_y1,
-                                           int show_leading_zero,
-                                           uint8_t colon_level) {
-    if (!font_file || !*font_file || !time_text || !*time_text) return -1;
-
-    int hour = 0;
-    int minute = 0;
-    if (sscanf(time_text, "%d:%d", &hour, &minute) != 2) return -1;
-    hour = clamp_int(hour, 0, 99);
-    minute = clamp_int(minute, 0, 59);
+ * Render a TrueType/OpenType clock into a fixed-slot off-screen canvas.
+ *
+ * Every numeric position uses the widest visible digit from the selected font,
+ * so changing minutes cannot move the clock. Glyph bearings, proportional
+ * widths, and unusual advance values do not affect the slot origins because
+ * placement is based on the bitmap's visible ink rather than its pen metrics.
+ *
+ * Numeric glyphs are right-anchored inside their fixed slots and the complete
+ * slot grid has one fixed screen origin. Minute changes therefore cannot move
+ * the clock. The final minute digit reaches right_pixel while the date and
+ * music share that same visible-pixel anchor.
+ */
+static int draw_clock_truetype_time_slotted_right_aligned(const char *font_file, int px_size, int hour, int minute, int right_pixel, int show_leading_zero, uint8_t colon_level) {
+    if (!font_file || !*font_file) return -1;
 
     char font_path[512];
     make_font_path(font_file, font_path, sizeof(font_path));
-    upper_size = clamp_int(upper_size, 18, 72);
 
     pthread_mutex_lock(&g_font.lock);
+    if (font_cache_ensure_locked(font_file, font_path, px_size) != 0 || !g_font.face) {
+        pthread_mutex_unlock(&g_font.lock);
+        return -1;
+    }
 
-    int selected_size = 0;
-    int region_w = region_x1 - region_x0 + 1;
-    int region_h = region_y1 - region_y0 + 1;
-    struct dashboard_clock_cell_metrics metrics;
-    memset(&metrics, 0, sizeof(metrics));
+    FT_Face face = g_font.face;
+    int digit_slot = 0;
+    int colon_slot = 0;
+    int min_y = 99999;
+    int max_y = -99999;
 
-    int cached = strcmp(g_dashboard_fit_font, font_file) == 0 &&
-                 g_dashboard_fit_upper_size == upper_size &&
-                 g_dashboard_fit_selected_size >= 18;
-
-    if (cached) {
-        selected_size = g_dashboard_fit_selected_size;
-        if (font_cache_ensure_locked(font_file, font_path, selected_size) != 0 || !g_font.face ||
-            dashboard_clock_metrics_locked(g_font.face, &metrics) != 0) {
-            pthread_mutex_unlock(&g_font.lock);
-            return -1;
-        }
-    } else {
-        if (font_cache_ensure_locked(font_file, font_path, upper_size) != 0 || !g_font.face) {
+    for (char c = '0'; c <= '9'; c++) {
+        if (FT_Load_Char(face, c, FT_LOAD_RENDER) != 0) {
             pthread_mutex_unlock(&g_font.lock);
             return -1;
         }
 
-        for (int size = upper_size; size >= 18; size--) {
-            if (FT_Set_Pixel_Sizes(g_font.face, 0, (FT_UInt)size) != 0) continue;
-            if (dashboard_clock_metrics_locked(g_font.face, &metrics) != 0) continue;
-            int height = metrics.max_y - metrics.min_y;
-            if (metrics.total_w <= region_w && height <= region_h) {
-                selected_size = size;
-                break;
+        FT_GlyphSlot glyph = face->glyph;
+        int left = ft_bitmap_leftmost_visible_col(&glyph->bitmap);
+        int right = ft_bitmap_rightmost_visible_col(&glyph->bitmap);
+        if (left < 0 || right < left) {
+            pthread_mutex_unlock(&g_font.lock);
+            return -1;
+        }
+
+        int ink_width = right - left + 1;
+        if (ink_width > digit_slot) digit_slot = ink_width;
+
+        int gy1 = glyph->bitmap_top;
+        int gy0 = gy1 - (int)glyph->bitmap.rows;
+        if (gy0 < min_y) min_y = gy0;
+        if (gy1 > max_y) max_y = gy1;
+    }
+
+    if (FT_Load_Char(face, ':', FT_LOAD_RENDER) != 0) {
+        pthread_mutex_unlock(&g_font.lock);
+        return -1;
+    }
+
+    {
+        FT_GlyphSlot glyph = face->glyph;
+        int left = ft_bitmap_leftmost_visible_col(&glyph->bitmap);
+        int right = ft_bitmap_rightmost_visible_col(&glyph->bitmap);
+        if (left < 0 || right < left) {
+            pthread_mutex_unlock(&g_font.lock);
+            return -1;
+        }
+
+        colon_slot = right - left + 1;
+        int gy1 = glyph->bitmap_top;
+        int gy0 = gy1 - (int)glyph->bitmap.rows;
+        if (gy0 < min_y) min_y = gy0;
+        if (gy1 > max_y) max_y = gy1;
+    }
+
+    if (digit_slot <= 0 || colon_slot <= 0 || max_y <= min_y) {
+        pthread_mutex_unlock(&g_font.lock);
+        return -1;
+    }
+
+    if (hour < 0) hour = 0;
+    else if (hour > 99) hour = 99;
+    if (minute < 0) minute = 0;
+    else if (minute > 99) minute = 99;
+
+    const int slot_gap = 1;
+    int visible_hour_digits = (show_leading_zero || hour >= 10) ? 2 : 1;
+    int character_count = visible_hour_digits + 3;
+    int total_w = digit_slot * (visible_hour_digits + 2)
+        + colon_slot + slot_gap * (character_count - 1);
+    if (total_w <= 0 || total_w > OLED_W) {
+        pthread_mutex_unlock(&g_font.lock);
+        return -1;
+    }
+
+    char time_text[8];
+    if (visible_hour_digits == 1)
+        snprintf(time_text, sizeof(time_text), "%d:%02d", hour, minute);
+    else
+        snprintf(time_text, sizeof(time_text), "%02d:%02d", hour, minute);
+
+    int text_h = max_y - min_y;
+    const int time_band_top = 0;
+    const int time_band_bottom = OLED_H - CLOCK_FOOTER_H;
+    int top_y = ((OLED_H - text_h) / 2) + CLOCK_TIME_Y_OFFSET;
+    if (top_y < time_band_top) top_y = time_band_top;
+    if (top_y + text_h > time_band_bottom) top_y = time_band_bottom - text_h;
+    if (top_y < 0) top_y = 0;
+    int baseline_y = top_y + max_y;
+
+    uint8_t canvas[OLED_W * OLED_H];
+    memset(canvas, 0, sizeof(canvas));
+
+    int slot_x = 0;
+    for (int i = 0; time_text[i]; i++) {
+        char c = time_text[i];
+        int slot_w = (c == ':') ? colon_slot : digit_slot;
+        if (FT_Load_Char(face, c, FT_LOAD_RENDER) != 0) {
+            pthread_mutex_unlock(&g_font.lock);
+            return -1;
+        }
+
+        FT_GlyphSlot glyph = face->glyph;
+        FT_Bitmap *bitmap = &glyph->bitmap;
+        int left = ft_bitmap_leftmost_visible_col(bitmap);
+        int right = ft_bitmap_rightmost_visible_col(bitmap);
+        if (left < 0 || right < left) {
+            pthread_mutex_unlock(&g_font.lock);
+            return -1;
+        }
+
+        int ink_width = right - left + 1;
+        /* Numeric glyphs are right-anchored inside fixed-width slots. This
+           keeps every slot origin fixed while ensuring the final minute digit
+           always reaches the shared visible-pixel anchor. The colon remains
+           centred in its own fixed slot. */
+        int ink_left = (c == ':')
+            ? slot_x + (slot_w - ink_width) / 2
+            : slot_x + slot_w - ink_width;
+        int bitmap_x = ink_left - left;
+        int bitmap_y = baseline_y - glyph->bitmap_top;
+        uint8_t foreground = (c == ':') ? colon_level : 15;
+
+        if (foreground > 0) {
+            for (unsigned int row = 0; row < bitmap->rows; row++) {
+                int y = bitmap_y + (int)row;
+                if (y < 0 || y >= OLED_H) continue;
+
+                for (unsigned int col = 0; col < bitmap->width; col++) {
+                    int x = bitmap_x + (int)col;
+                    if (x < 0 || x >= total_w) continue;
+
+                    uint8_t coverage = ft_bitmap_coverage_at(bitmap, row, col);
+                    uint8_t gray = oled_coverage_to_gray4(coverage, foreground);
+                    size_t index = (size_t)y * OLED_W + (size_t)x;
+                    if (gray > canvas[index]) canvas[index] = gray;
+                }
             }
         }
 
-        if (selected_size == 0) {
-            pthread_mutex_unlock(&g_font.lock);
-            return -1;
+        slot_x += slot_w + slot_gap;
+    }
+
+    /* Anchor the fixed slot grid, not the current glyph bounds. The complete
+       clock therefore keeps one X origin for every minute value. Because each
+       numeric glyph is right-anchored in its slot, the last visible minute
+       pixel still lands exactly on right_pixel. */
+    int screen_x = right_pixel - (total_w - 1);
+    for (int y = time_band_top; y < time_band_bottom; y++) {
+        for (int x = 0; x < total_w; x++) {
+            uint8_t gray = canvas[(size_t)y * OLED_W + (size_t)x];
+            if (gray == 0) continue;
+
+            int destination_x = screen_x + x;
+            if (destination_x < 0 || destination_x >= OLED_W) continue;
+            if (gray > oled_get_px(destination_x, y))
+                oled_set_px(destination_x, y, gray);
         }
-
-        g_font.loaded_size = selected_size;
-        safe_str(g_dashboard_fit_font, sizeof(g_dashboard_fit_font), font_file);
-        g_dashboard_fit_upper_size = upper_size;
-        g_dashboard_fit_selected_size = selected_size;
     }
-
-    int height = metrics.max_y - metrics.min_y;
-    int baseline_y = region_y0 + (region_h - height) / 2 - metrics.min_y;
-
-    unsigned char digits[4] = {
-        (unsigned char)('0' + ((hour / 10) % 10)),
-        (unsigned char)('0' + (hour % 10)),
-        (unsigned char)('0' + (minute / 10)),
-        (unsigned char)('0' + (minute % 10))
-    };
-    int visible_hour_digits = (show_leading_zero || hour >= 10) ? 2 : 1;
-    int grid_w = metrics.digit_cell_w * (visible_hour_digits + 2) +
-                 metrics.colon_cell_w + metrics.gap * (visible_hour_digits + 2);
-    int x = dashboard_clock_center_x() - (grid_w / 2);
-
-    if (visible_hour_digits == 2) {
-        dashboard_draw_mono_glyph_locked(g_font.face, digits[0], x,
-                                         metrics.digit_cell_w, baseline_y, 15);
-        x += metrics.digit_cell_w + metrics.gap;
-    }
-
-    dashboard_draw_mono_glyph_locked(g_font.face, digits[1], x,
-                                     metrics.digit_cell_w, baseline_y, 15);
-    x += metrics.digit_cell_w + metrics.gap;
-
-    dashboard_draw_mono_glyph_locked(g_font.face, ':', x,
-                                     metrics.colon_cell_w, baseline_y, colon_level);
-    x += metrics.colon_cell_w + metrics.gap;
-
-    dashboard_draw_mono_glyph_locked(g_font.face, digits[2], x,
-                                     metrics.digit_cell_w, baseline_y, 15);
-    x += metrics.digit_cell_w + metrics.gap;
-
-    dashboard_draw_mono_glyph_locked(g_font.face, digits[3], x,
-                                     metrics.digit_cell_w, baseline_y, 15);
 
     pthread_mutex_unlock(&g_font.lock);
     return 0;
 }
 
 
-struct dashboard_text_metrics {
+static void draw_date_right_aligned_culled(const struct tm *tmv, int min_x, int right_pixel) {
+    if (!tmv || right_pixel < min_x) return;
+
+    static const char *days_full[] = {
+        "SUNDAY", "MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY"
+    };
+    static const char *days_short[] = {
+        "SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"
+    };
+    static const char *months_full[] = {
+        "JANUARY", "FEBRUARY", "MARCH", "APRIL", "MAY", "JUNE",
+        "JULY", "AUGUST", "SEPTEMBER", "OCTOBER", "NOVEMBER", "DECEMBER"
+    };
+    static const char *months_short[] = {
+        "JAN", "FEB", "MAR", "APR", "MAY", "JUN",
+        "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"
+    };
+
+    int wday = clamp_int(tmv->tm_wday, 0, 6);
+    int mon = clamp_int(tmv->tm_mon, 0, 11);
+    int day = tmv->tm_mday;
+    int year = tmv->tm_year + 1900;
+
+    char candidates[4][96];
+    snprintf(candidates[0], sizeof(candidates[0]), "%s, %s %d %04d",
+             days_full[wday], months_full[mon], day, year);
+    snprintf(candidates[1], sizeof(candidates[1]), "%s, %s %d %04d",
+             days_short[wday], months_short[mon], day, year);
+    snprintf(candidates[2], sizeof(candidates[2]), "%s %d %04d",
+             months_short[mon], day, year);
+    snprintf(candidates[3], sizeof(candidates[3]), "%s %d",
+             months_short[mon], day);
+
+    int available = right_pixel - min_x + 1;
+    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+        int width = text5x7_ink_width(candidates[i]);
+        if (width > 0 && width <= available) {
+            draw_text5x7(right_pixel - width + 1, CLOCK_FOOTER_TEXT_Y, 1, candidates[i], 9);
+            return;
+        }
+    }
+}
+
+
+static void draw_clock_footer_contents(const struct tm *tmv,
+                                       const char *alarm_label, int alarm_active,
+                                       int audio_playing, int show_song_metadata, int story_playing,
+                                       const char *audio_display, uint64_t scroll_started_ms) {
+    if (tmv) draw_seconds_position_line(tmv->tm_sec);
+
+    int content_min_x = CLOCK_STATUS_TEXT_X;
+    if (!story_playing && !audio_playing) {
+        safe_str(g_footer_alarm_label, sizeof(g_footer_alarm_label), alarm_label);
+        content_min_x = draw_status_labels(g_footer_alarm_label, alarm_active);
+    }
+    g_footer_content_min_x = content_min_x;
+
+    /* Clock, date, and music share one visible right-edge pixel. */
+    if (audio_playing && show_song_metadata && audio_display && audio_display[0])
+        draw_song_metadata_line(audio_display, scroll_started_ms,
+                                content_min_x, CLOCK_CONTENT_RIGHT_PIXEL);
+    else
+        draw_date_right_aligned_culled(tmv, content_min_x, CLOCK_CONTENT_RIGHT_PIXEL);
+}
+
+
+static int song_metadata_marquee_active(void) {
+    int show;
+    int story_playing;
+    int audio_playing;
+    char audio_display[SONG_METADATA_TEXT_MAX];
+    uint64_t now_ms = monotonic_millis();
+
+    pthread_mutex_lock(&g_state.lock);
+    show = g_state.show_song_metadata;
+    story_playing = g_state.story_playing;
+    audio_playing = g_state.audio_playing;
+    safe_str(audio_display, sizeof(audio_display), g_state.audio_display);
+    if (story_playing) show = now_ms < g_state.story_title_until_ms;
+    pthread_mutex_unlock(&g_state.lock);
+
+    if (!audio_playing || !show || !audio_display[0]) return 0;
+    int available = CLOCK_CONTENT_RIGHT_PIXEL - g_footer_content_min_x + 1;
+    return available > 0 && text5x7_ink_width(audio_display) > available;
+}
+
+static void redraw_clock_footer(void) {
+    time_t now = time(NULL);
+    struct tm tmv;
+    localtime_r(&now, &tmv);
+    int alarm_active;
+    int audio_playing;
+    int show_song_metadata;
+    int story_playing;
+    uint64_t scroll_started_ms;
+    char audio_display[SONG_METADATA_TEXT_MAX];
+
+    pthread_mutex_lock(&g_state.lock);
+    alarm_active = g_state.alarm_active;
+    audio_playing = g_state.audio_playing;
+    show_song_metadata = g_state.show_song_metadata;
+    story_playing = g_state.story_playing;
+    if (story_playing)
+        show_song_metadata = monotonic_millis() < g_state.story_title_until_ms;
+    scroll_started_ms = g_state.audio_scroll_started_ms;
+    safe_str(audio_display, sizeof(audio_display), g_state.audio_display);
+    pthread_mutex_unlock(&g_state.lock);
+
+    oled_fill_rect(0, CLOCK_SECONDS_LINE_Y, OLED_W,
+                   OLED_H - CLOCK_SECONDS_LINE_Y, 0);
+    draw_clock_footer_contents(&tmv, g_footer_alarm_label, alarm_active,
+                               audio_playing, show_song_metadata,
+                               story_playing, audio_display, scroll_started_ms);
+}
+
+static int image_raw_pixel(const uint8_t *raw, int x, int y) {
+    if (!raw || x < 0 || y < 0 || x >= MP_IMAGE_WIDTH || y >= MP_IMAGE_HEIGHT) return 0;
+    return raw[y * MP_IMAGE_WIDTH + x];
+}
+
+static int load_image_raw_uncached_by_file(const char *file, int bedtime, uint8_t *raw, size_t raw_len) {
+    if (!raw || raw_len < MP_IMAGE_RAW_BYTES) return -1;
+    char path[512];
+    if (make_image_path_by_file(file, bedtime, path, sizeof(path)) != 0) return -1;
+
+    struct stat st;
+    if (stat(path, &st) != 0 || st.st_size != MP_IMAGE_RAW_BYTES) return -1;
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+
+    int rc = fread(raw, 1, MP_IMAGE_RAW_BYTES, f) == MP_IMAGE_RAW_BYTES ? 0 : -1;
+    if (fclose(f) != 0) rc = -1;
+    return rc;
+}
+
+static int load_image_raw_cached_by_file(const char *file, int bedtime, uint8_t *raw, size_t raw_len) {
+    if (!raw || raw_len < MP_IMAGE_RAW_BYTES || !safe_image_filename(file)) return -1;
+
+    pthread_mutex_lock(&g_image_raw_cache_lock);
+    unsigned long generation = g_image_raw_cache.generation;
+    if (g_image_raw_cache.valid && g_image_raw_cache.bedtime == bedtime && strcmp(g_image_raw_cache.file, file) == 0) {
+        memcpy(raw, g_image_raw_cache.raw, MP_IMAGE_RAW_BYTES);
+        pthread_mutex_unlock(&g_image_raw_cache_lock);
+        return 0;
+    }
+    pthread_mutex_unlock(&g_image_raw_cache_lock);
+
+    uint8_t tmp[MP_IMAGE_RAW_BYTES];
+    if (load_image_raw_uncached_by_file(file, bedtime, tmp, sizeof(tmp)) != 0) return -1;
+
+    pthread_mutex_lock(&g_image_raw_cache_lock);
+    if (g_image_raw_cache.generation == generation) {
+        safe_str(g_image_raw_cache.file, sizeof(g_image_raw_cache.file), file);
+        g_image_raw_cache.bedtime = bedtime ? 1 : 0;
+        memcpy(g_image_raw_cache.raw, tmp, MP_IMAGE_RAW_BYTES);
+        g_image_raw_cache.valid = 1;
+    }
+    pthread_mutex_unlock(&g_image_raw_cache_lock);
+
+    memcpy(raw, tmp, MP_IMAGE_RAW_BYTES);
+    return 0;
+}
+
+static int collect_image_files(int bedtime, char files[][ASSET_LIST_NAME_MAX], int max_files) {
+    return scan_asset_files(image_dir(bedtime), ASSET_LIST_IMAGE_RAW, files, max_files);
+}
+
+static int random_image_file(int bedtime, char *out, size_t out_len) {
+    char files[ASSET_LIST_MAX_FILES][ASSET_LIST_NAME_MAX];
+    int count = collect_image_files(bedtime, files, ASSET_LIST_MAX_FILES);
+    if (count <= 0) return -1;
+    safe_str(out, out_len, files[rand() % count]);
+    return 0;
+}
+
+static int sticky_image_file(int bedtime, char *out, size_t out_len) {
+    if (!out || out_len == 0) return -1;
+    out[0] = '\0';
+
+    time_t now = time(NULL);
+    struct rotating_image_state *state = &g_rotating_images[bedtime ? 1 : 0];
+
+    if (state->file[0] && now < state->next_change) {
+        uint8_t test[MP_IMAGE_RAW_BYTES];
+        if (load_image_raw_cached_by_file(state->file, bedtime, test, sizeof(test)) == 0) {
+            safe_str(out, out_len, state->file);
+            return 0;
+        }
+    }
+
+    if (random_image_file(bedtime, state->file, sizeof(state->file)) == 0) {
+        state->next_change = now + (bedtime
+            ? BEDTIME_IMAGE_CHANGE_SECONDS
+            : rand() % (CLOCK_IMAGE_CHANGE_MAX_SECONDS + 1));
+        safe_str(out, out_len, state->file);
+        return 0;
+    }
+
+    state->file[0] = '\0';
+    state->next_change = now + 60;
+    return -1;
+}
+
+static int clock_image_refresh_due(void) {
+    int bedtime = is_bedtime_now();
+    return time(NULL) >= g_rotating_images[bedtime ? 1 : 0].next_change;
+}
+
+static uint8_t image_raw_sample_bilinear(const uint8_t *raw, int x_fp, int y_fp) {
+    int x0 = x_fp >> 16;
+    int y0 = y_fp >> 16;
+    int x1 = x0 + 1;
+    int y1 = y0 + 1;
+    int wx = x_fp & 0xFFFF;
+    int wy = y_fp & 0xFFFF;
+
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 >= MP_IMAGE_WIDTH) x1 = MP_IMAGE_WIDTH - 1;
+    if (y1 >= MP_IMAGE_HEIGHT) y1 = MP_IMAGE_HEIGHT - 1;
+
+    int p00 = image_raw_pixel(raw, x0, y0);
+    int p10 = image_raw_pixel(raw, x1, y0);
+    int p01 = image_raw_pixel(raw, x0, y1);
+    int p11 = image_raw_pixel(raw, x1, y1);
+    int top = p00 * (65536 - wx) + p10 * wx;
+    int bottom = p01 * (65536 - wx) + p11 * wx;
+    int64_t value = (int64_t)top * (65536 - wy) + (int64_t)bottom * wy;
+    return (uint8_t)((value + (1LL << 31)) >> 32);
+}
+
+static uint8_t image_gray8_to_oled4(uint8_t gray8, int x, int y) {
+    static const uint8_t bayer4[16] = {
+         0,  8,  2, 10,
+        12,  4, 14,  6,
+         3, 11,  1,  9,
+        15,  7, 13,  5
+    };
+    int scaled = (int)gray8 * 15;
+    int level = scaled / 255;
+    int remainder = scaled - level * 255;
+    int threshold = ((int)bayer4[((y & 3) << 2) | (x & 3)] * 255 + 8) / 16;
+    if (remainder > threshold && level < 15) level++;
+    return (uint8_t)level;
+}
+
+static int draw_image_region_raw(const uint8_t *raw, int ox, int oy, int width, int height) {
+    if (!raw || width <= 0 || height <= 0) return -1;
+
+    int source_x = 0;
+    int source_y = 0;
+    int source_width = MP_IMAGE_WIDTH;
+    int source_height = MP_IMAGE_HEIGHT;
+
+    /* Fill the destination without distortion. Crop centrally to its final
+       aspect ratio, then resize the 8-bit source and quantize exactly once. */
+    if ((long long)source_width * height > (long long)source_height * width) {
+        source_width = (source_height * width) / height;
+        if (source_width < 1) source_width = 1;
+        source_x = (MP_IMAGE_WIDTH - source_width) / 2;
+    } else if ((long long)source_width * height < (long long)source_height * width) {
+        source_height = (source_width * height) / width;
+        if (source_height < 1) source_height = 1;
+        source_y = (MP_IMAGE_HEIGHT - source_height) / 2;
+    }
+
+    for (int y = 0; y < height; y++) {
+        int64_t sy_fp = ((int64_t)(2 * y + 1) * source_height * 65536) /
+                        (2 * height) - 32768 + ((int64_t)source_y << 16);
+        if (sy_fp < ((int64_t)source_y << 16)) sy_fp = (int64_t)source_y << 16;
+        int64_t sy_max = (int64_t)(source_y + source_height - 1) << 16;
+        if (sy_fp > sy_max) sy_fp = sy_max;
+
+        for (int x = 0; x < width; x++) {
+            int64_t sx_fp = ((int64_t)(2 * x + 1) * source_width * 65536) /
+                            (2 * width) - 32768 + ((int64_t)source_x << 16);
+            if (sx_fp < ((int64_t)source_x << 16)) sx_fp = (int64_t)source_x << 16;
+            int64_t sx_max = (int64_t)(source_x + source_width - 1) << 16;
+            if (sx_fp > sx_max) sx_fp = sx_max;
+
+            uint8_t gray8 = image_raw_sample_bilinear(raw, (int)sx_fp, (int)sy_fp);
+            oled_set_px(ox + x, oy + y, image_gray8_to_oled4(gray8, ox + x, oy + y));
+        }
+    }
+
+    return 0;
+}
+
+static int draw_image_region_by_file(const char *file, int bedtime,
+                                     int ox, int oy, int width, int height) {
+    uint8_t raw[MP_IMAGE_RAW_BYTES];
+    if (load_image_raw_cached_by_file(file, bedtime, raw, sizeof(raw)) != 0) return -1;
+    return draw_image_region_raw(raw, ox, oy, width, height);
+}
+
+static int draw_image_thumb_by_file(const char *file, int bedtime, int ox, int oy, int size) {
+    return draw_image_region_by_file(file, bedtime, ox, oy, size, size);
+}
+
+static void refresh_story_collage(void) {
+    char files[ASSET_LIST_MAX_FILES][ASSET_LIST_NAME_MAX];
+    int count = collect_image_files(1, files, ASSET_LIST_MAX_FILES);
+    memset(&g_story_collage, 0, sizeof(g_story_collage));
+    if (count <= 0) return;
+
+    int indices[ASSET_LIST_MAX_FILES];
+    for (int i = 0; i < count; i++) indices[i] = i;
+    for (int i = count - 1; i > 0; i--) {
+        int j = rand() % (i + 1);
+        int tmp = indices[i];
+        indices[i] = indices[j];
+        indices[j] = tmp;
+    }
+
+    g_story_collage.count = count < STORY_COLLAGE_MAX_IMAGES ? count : STORY_COLLAGE_MAX_IMAGES;
+    for (int i = 0; i < g_story_collage.count; i++)
+        safe_str(g_story_collage.files[i], sizeof(g_story_collage.files[i]), files[indices[i]]);
+}
+
+static int story_display_phase(void) {
+    uint64_t now_ms = monotonic_millis();
+    int phase = 0;
+    pthread_mutex_lock(&g_state.lock);
+    /* Keep the Story Mode intro visible for its full window even if the
+       audio thread exits very quickly during startup. Without this, a failed
+       or fast audio startup can make the OLED/browser preview look like it
+       only flashed instead of showing the configured intro message. */
+    if (now_ms < g_state.story_intro_until_ms) phase = 1;
+    else if (g_state.story_playing && now_ms < g_state.story_title_until_ms) phase = 2;
+    pthread_mutex_unlock(&g_state.lock);
+    return phase;
+}
+
+static int story_touch_input_locked(uint64_t now_ms) {
+    int locked;
+    pthread_mutex_lock(&g_state.lock);
+    locked = g_state.story_playing && now_ms < g_state.story_title_until_ms;
+    pthread_mutex_unlock(&g_state.lock);
+    return locked;
+}
+
+static void draw_story_mode_screen(const char *message) {
+    oled_clear_fb(0);
+
+    int count = g_story_collage.count;
+    if (count > 0) {
+        int gap = 3;
+        int total_w = count * STORY_COLLAGE_IMAGE_SIZE + (count - 1) * gap;
+        int x = (OLED_W - total_w) / 2;
+        int y = 2;
+        for (int i = 0; i < count; i++) {
+            (void)draw_image_thumb_by_file(g_story_collage.files[i], 1, x, y,
+                                           STORY_COLLAGE_IMAGE_SIZE);
+            x += STORY_COLLAGE_IMAGE_SIZE + gap;
+        }
+    } else {
+        const char *missing = "NO BEDTIME IMAGES";
+        int missing_w = text5x7_width(missing, 1);
+        draw_text5x7((OLED_W - missing_w) / 2, 25, 1, missing, 8);
+    }
+
+    oled_fill_rect(0, OLED_H - CLOCK_FOOTER_H, OLED_W, CLOCK_FOOTER_H, 0);
+    char text[STORY_MESSAGE_MAX];
+    safe_str(text, sizeof(text), message && *message ? message : "STORY MODE!");
+    for (size_t i = 0; text[i]; i++) text[i] = (char)toupper((unsigned char)text[i]);
+    int width = text5x7_width(text, 1);
+    int x = (OLED_W - width) / 2;
+    if (x < 0) x = 0;
+    draw_text5x7(x, OLED_H - 8, 1, text, 12);
+    oled_flush_full();
+}
+
+static int draw_clock_time_layer(int hour, int minute, int clock_24h_mode,
+                                 int oled_font, const char *oled_font_file,
+                                 int clock_font_size, uint8_t colon_level) {
+    int h1 = hour / 10;
+    int h2 = hour % 10;
+    int m1 = minute / 10;
+    int m2 = minute % 10;
+    const int clock_right_pixel = CLOCK_CONTENT_RIGHT_PIXEL;
+
+    int used_ttf = 0;
+    const char *clock_ttf = oled_font_file && oled_font_file[0] ? oled_font_file
+        : (oled_font == SYSTEM_DEFAULT_FONT_ID ? LEGACY_SYSTEM_DEFAULT_FONT_KEY : "");
+    if (clock_ttf[0]) {
+        if (draw_clock_truetype_time_slotted_right_aligned(
+                clock_ttf, clock_font_size, hour, minute, clock_right_pixel,
+                clock_24h_mode, colon_level) == 0)
+            used_ttf = 1;
+    }
+
+    if (!used_ttf && (oled_font == 2 || oled_font == 3)) {
+        int bold = (oled_font == 3);
+        int sx = bold ? 6 : 5;
+        int sy = 6;
+        int digit_w = 5 * sx;
+        int gap = bold ? 7 : 6;
+        int colon_w = sx + (bold ? 1 : 0);
+        int visible_hour_digits = (clock_24h_mode || h1 > 0) ? 2 : 1;
+        int total_w = digit_w * (visible_hour_digits + 2) +
+                      gap * (visible_hour_digits + 2) + colon_w;
+        int x = (clock_right_pixel + 1) - total_w;
+        int y = 0;
+
+        if (visible_hour_digits == 2) {
+            draw_pixel_digit(x, y, sx, sy, h1, 15, bold);
+            x += digit_w + gap;
+        }
+        draw_pixel_digit(x, y, sx, sy, h2, 15, bold);
+        x += digit_w + gap;
+        draw_pixel_colon(x, y, sx, sy, colon_level, bold);
+        x += colon_w + gap;
+        draw_pixel_digit(x, y, sx, sy, m1, 15, bold);
+        x += digit_w + gap;
+        draw_pixel_digit(x, y, sx, sy, m2, 15, bold);
+    } else if (!used_ttf) {
+        int y = 0;
+        int w = 24;
+        int h = 43;
+        int t = (oled_font == 1) ? 3 : 4;
+        int visible_hour_digits = (clock_24h_mode || h1 > 0) ? 2 : 1;
+        int total_w = (visible_hour_digits == 2) ? 126 : 97;
+        int x = (clock_right_pixel + 1) - total_w;
+
+        if (visible_hour_digits == 2) {
+            draw_seg_digit(x, y, w, h, t, h1, 15);
+            x += 29;
+        }
+        draw_seg_digit(x, y, w, h, t, h2, 15);
+        x += 31;
+        draw_seg_colon(x, y, (oled_font == 1) ? 4 : 5, colon_level);
+        x += 12;
+        draw_seg_digit(x, y, w, h, t, m1, 15);
+        x += 29;
+        draw_seg_digit(x, y, w, h, t, m2, 15);
+    }
+
+    int clock_left_pixel = clock_right_pixel;
+    struct oled_visible_bounds clock_bounds;
+    if (oled_find_visible_bounds(0, 0, OLED_W - 1,
+                                 CLOCK_SECONDS_LINE_Y - 1,
+                                 &clock_bounds) == 0)
+        clock_left_pixel = clock_bounds.left;
+    return clock_left_pixel;
+}
+
+static void build_clock_tick_cache(int hour, int minute, int clock_24h_mode,
+                                   int oled_font, const char *oled_font_file,
+                                   int clock_font_size) {
+    uint8_t *previous_target = g_oled_render_fb;
+
+    memset(g_clock_tick_cache.colon_off_fb, 0,
+           sizeof(g_clock_tick_cache.colon_off_fb));
+    g_oled_render_fb = g_clock_tick_cache.colon_off_fb;
+    (void)draw_clock_time_layer(hour, minute, clock_24h_mode, oled_font,
+                                oled_font_file, clock_font_size, 0);
+
+    memset(g_clock_tick_cache.colon_on_fb, 0,
+           sizeof(g_clock_tick_cache.colon_on_fb));
+    g_oled_render_fb = g_clock_tick_cache.colon_on_fb;
+    (void)draw_clock_time_layer(hour, minute, clock_24h_mode, oled_font,
+                                oled_font_file, clock_font_size, 15);
+
+    g_oled_render_fb = previous_target;
+    g_clock_tick_cache.valid = 1;
+}
+
+static int update_clock_second_tick(int second, int colon_phase) {
+    if (!g_clock_tick_cache.valid) return -1;
+
+    const uint8_t *source = colon_phase
+        ? g_clock_tick_cache.colon_on_fb
+        : g_clock_tick_cache.colon_off_fb;
+
+    for (size_t i = 0; i < OLED_FB_BYTES; i++) {
+        if (g_clock_tick_cache.colon_off_fb[i] !=
+            g_clock_tick_cache.colon_on_fb[i])
+            g_oled.fb[i] = source[i];
+    }
+
+    draw_seconds_position_line(second);
+    return 0;
+}
+
+static void draw_clock_screen(void) {
+    time_t now = time(NULL);
+    struct tm tmv;
+    localtime_r(&now, &tmv);
+
+    int raw_hour = tmv.tm_hour;
+    int minute = tmv.tm_min;
+    int clock_24h_mode = 0;
+    int hour;
+
+    g_clock_tick_cache.valid = 0;
+
+    pthread_mutex_lock(&g_state.lock);
+    struct alarm_slot alarms[MAX_ALARMS];
+    memcpy(alarms, g_state.alarms, sizeof(alarms));
+    int oled_font = g_state.oled_font;
+    int alarm_active = g_state.alarm_active;
+    int audio_playing = g_state.audio_playing;
+    int show_song_metadata = g_state.show_song_metadata;
+    int story_playing = g_state.story_playing;
+    uint64_t story_intro_until_ms = g_state.story_intro_until_ms;
+    uint64_t story_title_until_ms = g_state.story_title_until_ms;
+    char story_message[STORY_MESSAGE_MAX];
+    safe_str(story_message, sizeof(story_message), g_state.story_message);
+    uint64_t audio_scroll_started_ms = g_state.audio_scroll_started_ms;
+    char audio_display[SONG_METADATA_TEXT_MAX];
+    safe_str(audio_display, sizeof(audio_display), g_state.audio_display);
+    clock_24h_mode = g_state.clock_24h_mode;
+    char oled_font_file[128];
+    int oled_font_size = g_state.oled_font_size;
+    int clock_font_size = clamp_int(oled_font_size, 18, 54);
+    safe_str(oled_font_file, sizeof(oled_font_file), g_state.oled_font_file);
+    pthread_mutex_unlock(&g_state.lock);
+
+    char alarm_label[32];
+    format_footer_alarm_label(alarms, now, clock_24h_mode,
+                              alarm_label, sizeof(alarm_label));
+
+    uint64_t display_now_ms = monotonic_millis();
+    if (display_now_ms < story_intro_until_ms) {
+        draw_story_mode_screen(story_message);
+        return;
+    }
+    if (story_playing)
+        show_song_metadata = display_now_ms < story_title_until_ms;
+
+    if (!clock_24h_mode) {
+        hour = raw_hour;
+        if (hour == 0) hour = 12;
+        else if (hour > 12) hour -= 12;
+    } else {
+        hour = raw_hour;
+    }
+
+    oled_clear_fb(0);
+    uint8_t colon_level = clock_colon_blink_level();
+
+    int bedtime = is_bedtime_now();
+    char random_image_file[IMAGE_FILE_MAX];
+    int image_ready = sticky_image_file(bedtime ? 1 : 0,
+                                        random_image_file,
+                                        sizeof(random_image_file)) == 0;
+
+    int clock_left_pixel = draw_clock_time_layer(
+        hour, minute, clock_24h_mode, oled_font, oled_font_file,
+        clock_font_size, colon_level);
+
+    build_clock_tick_cache(hour, minute, clock_24h_mode, oled_font,
+                           oled_font_file, clock_font_size);
+
+    /* The normal clock assumes the full HH:MM footprint for spacing. The image
+       uses a 96x48 maximum window with two blank pixels from the screen edge,
+       the seconds line, and the first visible clock pixel. Very wide fonts may
+       reduce the image width, but never the safety gap. All clock artwork uses
+       one canonical 128x64 RAW8 source. */
+    if (image_ready) {
+        int image_right_limit = clock_left_pixel - CLOCK_IMAGE_FONT_GAP - 1;
+        int image_width = image_right_limit - CLOCK_IMAGE_X + 1;
+        if (image_width > CLOCK_IMAGE_MAX_WIDTH) image_width = CLOCK_IMAGE_MAX_WIDTH;
+        if (image_width > 0 && CLOCK_IMAGE_HEIGHT > 0) {
+            (void)draw_image_region_by_file(random_image_file, bedtime ? 1 : 0,
+                                            CLOCK_IMAGE_X, CLOCK_IMAGE_Y,
+                                            image_width, CLOCK_IMAGE_HEIGHT);
+        }
+    }
+
+    draw_clock_footer_contents(&tmv, alarm_label, alarm_active,
+                               audio_playing, show_song_metadata,
+                               story_playing, audio_display, audio_scroll_started_ms);
+
+    /* Full clock composition occurs only for minute, state, font, screen, or
+       image changes. Once-per-second updates use the cached colon layer and
+       seconds row without clearing or redrawing the artwork. */
+    (void)oled_flush();
+}
+
+
+static void sanitize_message_text(char *s, size_t s_len) {
+    if (!s || s_len == 0) return;
+
+    char out[192];
+    size_t j = 0;
+    int last_space = 1;
+
+    for (const unsigned char *p = (const unsigned char *)s; *p && j + 1 < sizeof(out); p++) {
+        unsigned char ch = *p;
+        if (ch == '\r' || ch == '\n' || ch == '\t') ch = ' ';
+        if (ch < 32 || ch > 126) continue;
+        if (ch == '<' || ch == '>' || ch == '&' || ch == '"') continue;
+        if (ch == ' ') {
+            if (last_space) continue;
+            last_space = 1;
+        } else {
+            last_space = 0;
+        }
+        out[j++] = (char)ch;
+    }
+
+    while (j > 0 && out[j - 1] == ' ') j--;
+    out[j] = '\0';
+    safe_str(s, s_len, out);
+}
+
+struct ttf_line_metrics {
     int min_x;
-    int max_x;
-    int min_y;
-    int max_y;
-    int advance_x;
+    int width;
+    int ascent;
+    int descent;
 };
 
-static int dashboard_text_metrics_locked(FT_Face face, const char *text,
-                                         struct dashboard_text_metrics *metrics) {
+static int measure_ttf_line_locked(FT_Face face, const char *text, struct ttf_line_metrics *metrics) {
     if (!face || !text || !*text || !metrics) return -1;
 
     int pen_x = 0;
     int min_x = 99999;
     int max_x = -99999;
-    int min_y = 99999;
-    int max_y = -99999;
+    int ascent = 0;
+    int descent = 0;
 
-    for (const unsigned char *p = (const unsigned char *)text; *p; p++) {
-        if (dashboard_load_mono_glyph_locked(face, *p) != 0) return -1;
+    for (const unsigned char *ch = (const unsigned char *)text; *ch; ch++) {
+        if (FT_Load_Char(face, *ch, FT_LOAD_RENDER) != 0) continue;
         FT_GlyphSlot glyph = face->glyph;
-        FT_Bitmap *bitmap = &glyph->bitmap;
-        int glyph_x0 = pen_x + glyph->bitmap_left;
-        int glyph_x1 = glyph_x0 + (int)bitmap->width;
-        int glyph_y0 = -glyph->bitmap_top;
-        int glyph_y1 = glyph_y0 + (int)bitmap->rows;
-        if (glyph_x0 < min_x) min_x = glyph_x0;
-        if (glyph_x1 > max_x) max_x = glyph_x1;
-        if (glyph_y0 < min_y) min_y = glyph_y0;
-        if (glyph_y1 > max_y) max_y = glyph_y1;
-
-        int advance = (int)(glyph->advance.x >> 6);
-        if (advance <= 0) advance = (int)bitmap->width + 1;
-        pen_x += advance;
+        int gx0 = (pen_x >> 6) + glyph->bitmap_left;
+        int gx1 = gx0 + (int)glyph->bitmap.width;
+        int bottom = (int)glyph->bitmap.rows - glyph->bitmap_top;
+        if (gx0 < min_x) min_x = gx0;
+        if (gx1 > max_x) max_x = gx1;
+        if (glyph->bitmap_top > ascent) ascent = glyph->bitmap_top;
+        if (bottom > descent) descent = bottom;
+        pen_x += (int)glyph->advance.x;
     }
 
-    if (max_x <= min_x || max_y <= min_y) return -1;
+    if (min_x == 99999) return -1;
     metrics->min_x = min_x;
-    metrics->max_x = max_x;
-    metrics->min_y = min_y;
-    metrics->max_y = max_y;
-    metrics->advance_x = pen_x;
+    metrics->width = max_x > min_x ? max_x - min_x : (pen_x >> 6);
+    metrics->ascent = ascent;
+    metrics->descent = descent > 0 ? descent : 0;
     return 0;
 }
 
-static void dashboard_draw_text_glyph_locked(FT_Face face, unsigned char ch,
-                                             int pen_x, int baseline_y,
-                                             uint8_t level) {
-    if (!face || level == 0 || dashboard_load_mono_glyph_locked(face, ch) != 0) return;
-
-    FT_GlyphSlot glyph = face->glyph;
-    FT_Bitmap *bitmap = &glyph->bitmap;
-    int gx = pen_x + glyph->bitmap_left;
-    int gy = baseline_y - glyph->bitmap_top;
-    int pitch = bitmap->pitch;
-    int row_stride = pitch >= 0 ? pitch : -pitch;
-
-    for (unsigned int row = 0; row < bitmap->rows; row++) {
-        unsigned int source_row = pitch >= 0 ? row : bitmap->rows - 1u - row;
-        const unsigned char *row_data =
-            bitmap->buffer + source_row * (unsigned int)row_stride;
-        for (unsigned int col = 0; col < bitmap->width; col++) {
-            if (row_data[col >> 3] & (0x80u >> (col & 7u)))
-                oled_set_px(gx + (int)col, gy + (int)row, level);
-        }
-    }
-}
-
-static int draw_room_temperature_ttf_binary(const char *font_file, int upper_size,
-                                             const char *temperature_text,
-                                             int region_x0, int region_y0,
-                                             int region_x1, int region_y1,
-                                             uint8_t level) {
-    if (!font_file || !*font_file || !temperature_text || !*temperature_text)
-        return -1;
+static int with_ttf_line_metrics(const char *font_file, int px_size, const char *text,
+                                 struct ttf_line_metrics *metrics) {
+    if (!font_file || !*font_file || !text || !*text || !metrics) return -1;
 
     char font_path[512];
     make_font_path(font_file, font_path, sizeof(font_path));
-    upper_size = clamp_int(upper_size, 14, 34);
 
     pthread_mutex_lock(&g_font.lock);
+    int rc = font_cache_ensure_locked(font_file, font_path, px_size) == 0 && g_font.face
+        ? measure_ttf_line_locked(g_font.face, text, metrics)
+        : -1;
+    pthread_mutex_unlock(&g_font.lock);
+    return rc;
+}
 
-    int selected_size = 0;
-    struct dashboard_text_metrics metrics;
-    memset(&metrics, 0, sizeof(metrics));
-    const int region_w = region_x1 - region_x0 + 1;
-    const int region_h = region_y1 - region_y0 + 1;
-    const int degree_reserve = 4;
+static int draw_truetype_line_cached_baseline(const char *font_file, int px_size,
+                                              const char *text, int min_x,
+                                              int x, int baseline_y) {
+    if (!font_file || !*font_file || !text || !*text) return -1;
 
-    int cached = strcmp(g_room_fit_font, font_file) == 0 &&
-                 g_room_fit_upper_size == upper_size &&
-                 g_room_fit_selected_size >= 14;
+    char font_path[512];
+    make_font_path(font_file, font_path, sizeof(font_path));
 
-    if (cached) {
-        selected_size = g_room_fit_selected_size;
-        if (font_cache_ensure_locked(font_file, font_path, selected_size) != 0 ||
-            !g_font.face ||
-            dashboard_text_metrics_locked(g_font.face, temperature_text, &metrics) != 0) {
-            pthread_mutex_unlock(&g_font.lock);
-            return -1;
-        }
-    } else {
-        if (font_cache_ensure_locked(font_file, font_path, upper_size) != 0 || !g_font.face) {
-            pthread_mutex_unlock(&g_font.lock);
-            return -1;
-        }
+    pthread_mutex_lock(&g_font.lock);
+    if (font_cache_ensure_locked(font_file, font_path, px_size) != 0 || !g_font.face) {
+        pthread_mutex_unlock(&g_font.lock);
+        return -1;
+    }
 
-        struct dashboard_text_metrics worst_case;
-        memset(&worst_case, 0, sizeof(worst_case));
-        for (int size = upper_size; size >= 14; size--) {
-            if (FT_Set_Pixel_Sizes(g_font.face, 0, (FT_UInt)size) != 0) continue;
-            if (dashboard_text_metrics_locked(g_font.face, "-99.9", &worst_case) != 0)
-                continue;
-            int worst_w = worst_case.max_x - worst_case.min_x;
-            int worst_h = worst_case.max_y - worst_case.min_y;
-            if (worst_w + degree_reserve <= region_w && worst_h <= region_h) {
-                selected_size = size;
-                break;
+    FT_Face face = g_font.face;
+    int origin_x = x - min_x;
+    int pen_x = 0;
+    int drew = 0;
+    for (const unsigned char *ch = (const unsigned char *)text; *ch; ch++) {
+        if (FT_Load_Char(face, *ch, FT_LOAD_RENDER) != 0) continue;
+        FT_GlyphSlot glyph = face->glyph;
+        drew = 1;
+        FT_Bitmap *bitmap = &glyph->bitmap;
+        int gx = origin_x + (pen_x >> 6) + glyph->bitmap_left;
+        int gy = baseline_y - glyph->bitmap_top;
+
+        for (unsigned int row = 0; row < bitmap->rows; row++) {
+            for (unsigned int col = 0; col < bitmap->width; col++) {
+                uint8_t coverage = 0;
+                if (bitmap->pixel_mode == FT_PIXEL_MODE_GRAY) {
+                    coverage = bitmap->buffer[row * bitmap->pitch + col];
+                } else if (bitmap->pixel_mode == FT_PIXEL_MODE_MONO) {
+                    uint8_t byte = bitmap->buffer[row * bitmap->pitch + (col >> 3)];
+                    coverage = (byte & (0x80 >> (col & 7))) ? 255 : 0;
+                }
+                oled_blend_px(gx + (int)col, gy + (int)row, coverage, 15);
             }
         }
-
-        if (selected_size == 0 ||
-            FT_Set_Pixel_Sizes(g_font.face, 0, (FT_UInt)selected_size) != 0 ||
-            dashboard_text_metrics_locked(g_font.face, temperature_text, &metrics) != 0) {
-            pthread_mutex_unlock(&g_font.lock);
-            return -1;
-        }
-
-        g_font.loaded_size = selected_size;
-        safe_str(g_room_fit_font, sizeof(g_room_fit_font), font_file);
-        g_room_fit_upper_size = upper_size;
-        g_room_fit_selected_size = selected_size;
+        pen_x += (int)glyph->advance.x;
     }
-
-    int text_w = metrics.max_x - metrics.min_x;
-    int text_h = metrics.max_y - metrics.min_y;
-    int total_w = text_w + degree_reserve;
-    int text_left = region_x0 + (region_w - total_w) / 2;
-    int pen_x = text_left - metrics.min_x;
-    int baseline_y = region_y0 + (region_h - text_h) / 2 - metrics.min_y;
-
-    for (const unsigned char *ch = (const unsigned char *)temperature_text; *ch; ch++) {
-        if (dashboard_load_mono_glyph_locked(g_font.face, *ch) != 0) continue;
-        int advance = (int)(g_font.face->glyph->advance.x >> 6);
-        if (advance <= 0) advance = (int)g_font.face->glyph->bitmap.width + 1;
-        dashboard_draw_text_glyph_locked(g_font.face, *ch, pen_x, baseline_y, level);
-        pen_x += advance;
-    }
-
-    int degree_x = text_left + text_w + 1;
-    int degree_y = baseline_y + metrics.min_y + 1;
-    oled_set_px(degree_x + 1, degree_y, level);
-    oled_set_px(degree_x, degree_y + 1, level);
-    oled_set_px(degree_x + 2, degree_y + 1, level);
-    oled_set_px(degree_x + 1, degree_y + 2, level);
 
     pthread_mutex_unlock(&g_font.lock);
-    return 0;
+    return drew ? 0 : -1;
 }
 
-static void draw_weather_compact_text_scaled_centered(
-    int x0,
-    int x1,
-    int y,
-    const char *text,
-    int scale,
-    uint8_t level
-) {
-    if (!text || scale < 1) return;
+static int ttf_line_width_cached(const char *font_file, int px_size, const char *text) {
+    struct ttf_line_metrics metrics;
+    return with_ttf_line_metrics(font_file, px_size, text, &metrics) == 0 ? metrics.width : 0;
+}
 
-    int unscaled_width = weather_compact_text_width(text);
-    int width = unscaled_width * scale;
-    int x = x0 + ((x1 - x0 + 1 - width) / 2);
-
-    for (const char *p = text; *p; p++) {
-        uint8_t rows[5];
-        int glyph_width = weather_compact_glyph(*p, rows);
-        if (glyph_width <= 0) continue;
-        for (int row = 0; row < 5; row++) {
-            for (int col = 0; col < glyph_width; col++) {
-                if (rows[row] & (1u << (glyph_width - 1 - col)))
-                    oled_fill_rect(x + col * scale, y + row * scale,
-                                   scale, scale, level);
-            }
-        }
-        x += (glyph_width + 1) * scale;
+static int message_line_width(const char *font_file, int px_size, const char *text, int scale) {
+    if (font_file && *font_file) {
+        int w = ttf_line_width_cached(font_file, px_size, text);
+        if (w > 0) return w;
     }
+    return text5x7_width(text, scale);
 }
 
-static void draw_room_temperature_panel(
-    int x0,
-    int x1,
-    const char *font_file,
-    int upper_font_size,
-    const struct room_sensor_snapshot *sensor
-) {
-    char temperature_text[16];
-    char fallback_text[16];
-    char humidity_text[16];
+static int wrap_message_lines(const char *font_file, int px_size, const char *text, int max_w, char lines[][MESSAGE_LINE_CHARS], int max_lines, int scale) {
+    if (!text || !*text || !lines || max_lines <= 0) return 0;
 
-    int has_reading = sensor &&
-        (sensor->status == ROOM_SENSOR_ACTIVE || sensor->status == ROOM_SENSOR_STALE);
-    uint8_t temperature_level =
-        sensor && sensor->status == ROOM_SENSOR_STALE ? 9 : 15;
-    uint8_t humidity_level =
-        sensor && sensor->status == ROOM_SENSOR_STALE ? 6 : 10;
+    char work[192];
+    safe_str(work, sizeof(work), text);
 
-    if (has_reading) {
-        double temperature = sensor->temperature_c;
-        if (temperature < -99.9) temperature = -99.9;
-        if (temperature > 99.9) temperature = 99.9;
-        int humidity = clamp_int((int)lround(sensor->humidity_percent), 0, 100);
-        snprintf(temperature_text, sizeof(temperature_text), "%.1f", temperature);
-        snprintf(fallback_text, sizeof(fallback_text), "%.1f^", temperature);
-        snprintf(humidity_text, sizeof(humidity_text), "%d%%", humidity);
-    } else {
-        safe_str(temperature_text, sizeof(temperature_text), "--.-");
-        safe_str(fallback_text, sizeof(fallback_text), "--.-^");
-        safe_str(humidity_text, sizeof(humidity_text), "--%");
-        temperature_level = 8;
-        humidity_level = 6;
-    }
+    int count = 0;
+    char line[MESSAGE_LINE_CHARS] = "";
 
-    int used_ttf = font_file && *font_file &&
-        draw_room_temperature_ttf_binary(
-            font_file,
-            upper_font_size,
-            temperature_text,
-            x0 + 2,
-            13,
-            x1 - 2,
-            43,
-            temperature_level
-        ) == 0;
+    char *saveptr = NULL;
+    for (char *tok = strtok_r(work, " ", &saveptr); tok; tok = strtok_r(NULL, " ", &saveptr)) {
+        char test[MESSAGE_LINE_CHARS];
+        if (line[0]) snprintf(test, sizeof(test), "%s %s", line, tok);
+        else snprintf(test, sizeof(test), "%s", tok);
 
-    if (!used_ttf)
-        draw_weather_compact_text_scaled_centered(
-            x0 + 1, x1 - 1, 23, fallback_text, 2, temperature_level);
-
-    draw_weather_compact_text_centered(
-        x0 + 1, x1 - 1, WEATHER_PANEL_LOWER_ROW_Y,
-        humidity_text, humidity_level);
-}
-
-
-static void draw_dashboard_pixel_digit_right_aligned(int cell_x, int cell_w,
-                                                       int y, int sx, int sy,
-                                                       int digit, uint8_t level) {
-    if (digit < 0 || digit > 9) return;
-
-    int rightmost_column = -1;
-    for (int row = 0; row < 7; row++) {
-        uint8_t bits = font5x7_digits[digit][row];
-        for (int col = 0; col < 5; col++) {
-            if ((bits & (1 << (4 - col))) && col > rightmost_column)
-                rightmost_column = col;
-        }
-    }
-    if (rightmost_column < 0) return;
-
-    int x = cell_x + cell_w - (rightmost_column + 1) * sx;
-    draw_pixel_digit(x, y, sx, sy, digit, level, 0);
-}
-
-static void draw_dashboard_time_pixel_fallback(int hour, int minute,
-                                                int show_leading_zero,
-                                                uint8_t colon_level) {
-    hour = clamp_int(hour, 0, 99);
-    minute = clamp_int(minute, 0, 59);
-
-    const int region_y0 = DASHBOARD_CLOCK_TIME_Y0;
-    const int region_y1 = DASHBOARD_CLOCK_TIME_Y1;
-    const int sx = 3;
-    const int sy = 6;
-    const int digit_cell_w = 5 * sx;
-    const int colon_cell_w = sx;
-    const int gap = 2;
-    const int glyph_h = 7 * sy;
-    int visible_hour_digits = (show_leading_zero || hour >= 10) ? 2 : 1;
-    int grid_w = digit_cell_w * (visible_hour_digits + 2) +
-                 colon_cell_w + gap * (visible_hour_digits + 2);
-
-    int x = dashboard_clock_center_x() - (grid_w / 2);
-    int y = region_y0 + ((region_y1 - region_y0 + 1) - glyph_h) / 2;
-    int digits[4] = {hour / 10, hour % 10, minute / 10, minute % 10};
-
-    if (visible_hour_digits == 2) {
-        draw_dashboard_pixel_digit_right_aligned(x, digit_cell_w, y, sx, sy, digits[0], 15);
-        x += digit_cell_w + gap;
-    }
-    draw_dashboard_pixel_digit_right_aligned(x, digit_cell_w, y, sx, sy, digits[1], 15);
-    x += digit_cell_w + gap;
-    draw_pixel_colon(x, y, sx, sy, colon_level, 0);
-    x += colon_cell_w + gap;
-    draw_dashboard_pixel_digit_right_aligned(x, digit_cell_w, y, sx, sy, digits[2], 15);
-    x += digit_cell_w + gap;
-    draw_dashboard_pixel_digit_right_aligned(x, digit_cell_w, y, sx, sy, digits[3], 15);
-}
-
-
-
-/*
- * Centre the clock from the pixels that were actually rendered.
- *
- * Font advance widths, side bearings, and narrow digits can make a nominally
- * centred cell grid look offset. This pass finds the visible horizontal bounds
- * and translates the complete clock as one image. It therefore works for every
- * FreeType font and for the built-in pixel fallback without font-specific
- * offsets. The colon blink cannot change the result because the outer digits
- * define the horizontal bounds.
- */
-static int dashboard_center_rendered_clock_x(int x0, int y0, int x1, int y1) {
-    x0 = clamp_int(x0, 0, OLED_W - 1);
-    x1 = clamp_int(x1, 0, OLED_W - 1);
-    y0 = clamp_int(y0, 0, OLED_H - 1);
-    y1 = clamp_int(y1, 0, OLED_H - 1);
-    if (x1 < x0 || y1 < y0) return 0;
-
-    int ink_x0 = x1 + 1;
-    int ink_x1 = x0 - 1;
-    for (int y = y0; y <= y1; y++) {
-        for (int x = x0; x <= x1; x++) {
-            if (oled_get_px(x, y) == 0) continue;
-            if (x < ink_x0) ink_x0 = x;
-            if (x > ink_x1) ink_x1 = x;
-        }
-    }
-    if (ink_x1 < ink_x0) return 0;
-
-    const int target_center2 = x0 + x1;
-    const int ink_center2 = ink_x0 + ink_x1;
-    const int delta2 = target_center2 - ink_center2;
-    int shift_x = delta2 >= 0 ? (delta2 + 1) / 2 : (delta2 - 1) / 2;
-    shift_x = clamp_int(shift_x, x0 - ink_x0, x1 - ink_x1);
-    if (shift_x == 0) return 0;
-
-    uint8_t row[OLED_W];
-    const int width = x1 - x0 + 1;
-    for (int y = y0; y <= y1; y++) {
-        for (int i = 0; i < width; i++) row[i] = oled_get_px(x0 + i, y);
-        for (int x = x0; x <= x1; x++) oled_set_px(x, y, 0);
-        for (int i = 0; i < width; i++) {
-            int destination_x = x0 + i + shift_x;
-            if (row[i] != 0 && destination_x >= x0 && destination_x <= x1)
-                oled_set_px(destination_x, y, row[i]);
-        }
-    }
-    return shift_x;
-}
-
-
-static int draw_dashboard_time_layer(int hour, int minute, int clock_24h_mode,
-                                     const char *font_file, int upper_font_size,
-                                     uint8_t colon_level) {
-    char time_text[32];
-    if (clock_24h_mode)
-        snprintf(time_text, sizeof(time_text), "%02d:%02d", hour, minute);
-    else
-        snprintf(time_text, sizeof(time_text), "%d:%02d", hour, minute);
-
-    int used_ttf = 0;
-    if (font_file && font_file[0]) {
-        used_ttf = draw_dashboard_time_ttf_binary(
-            font_file, upper_font_size, time_text,
-            WEATHER_LEFT_X0 + 2, DASHBOARD_CLOCK_TIME_Y0,
-            WEATHER_LEFT_X1 - 2, DASHBOARD_CLOCK_TIME_Y1,
-            clock_24h_mode, colon_level) == 0;
-    }
-    if (!used_ttf)
-        draw_dashboard_time_pixel_fallback(hour, minute, clock_24h_mode,
-                                           colon_level);
-
-    (void)dashboard_center_rendered_clock_x(
-        DASHBOARD_CLOCK_CONTENT_X0, DASHBOARD_CLOCK_TIME_Y0,
-        DASHBOARD_CLOCK_CONTENT_X1, DASHBOARD_CLOCK_TIME_Y1);
-    return 0;
-}
-
-static void build_dashboard_tick_cache(int hour, int minute, int clock_24h_mode,
-                                       const char *font_file,
-                                       int upper_font_size) {
-    uint8_t *previous_target = g_oled_render_fb;
-
-    memset(g_dashboard_tick_cache.colon_off_fb, 0,
-           sizeof(g_dashboard_tick_cache.colon_off_fb));
-    g_oled_render_fb = g_dashboard_tick_cache.colon_off_fb;
-    (void)draw_dashboard_time_layer(hour, minute, clock_24h_mode,
-                                    font_file, upper_font_size, 0);
-
-    memset(g_dashboard_tick_cache.colon_on_fb, 0,
-           sizeof(g_dashboard_tick_cache.colon_on_fb));
-    g_oled_render_fb = g_dashboard_tick_cache.colon_on_fb;
-    (void)draw_dashboard_time_layer(hour, minute, clock_24h_mode,
-                                    font_file, upper_font_size, 15);
-
-    g_oled_render_fb = previous_target;
-    g_dashboard_tick_cache.valid = 1;
-}
-
-static int update_dashboard_second_tick(int second, int colon_phase) {
-    if (!g_dashboard_tick_cache.valid) return -1;
-
-    const uint8_t *source = colon_phase
-        ? g_dashboard_tick_cache.colon_on_fb
-        : g_dashboard_tick_cache.colon_off_fb;
-    for (size_t i = 0; i < OLED_FB_BYTES; i++) {
-        if (g_dashboard_tick_cache.colon_off_fb[i] !=
-            g_dashboard_tick_cache.colon_on_fb[i])
-            g_oled.fb[i] = source[i];
-    }
-    draw_dashboard_seconds_position_line(second);
-    return 0;
-}
-
-static void dashboard_audio_display(char *out, size_t out_len,
-                                    const char *title, const char *artist,
-                                    const char *file) {
-    if (!out || out_len == 0) return;
-    out[0] = '\0';
-
-    /* Filter local OLED copies only; API and web metadata remain unmodified. */
-    char oled_title[MP_ID3_TEXT_MAX];
-    char oled_artist[MP_ID3_TEXT_MAX];
-    char oled_file[MUSIC_FILE_MAX];
-    oled_filter_metadata_text(title, oled_title, sizeof(oled_title));
-    oled_filter_metadata_text(artist, oled_artist, sizeof(oled_artist));
-    oled_filter_metadata_text(file, oled_file, sizeof(oled_file));
-
-    if (oled_title[0] && oled_artist[0])
-        snprintf(out, out_len, "%s - %s", oled_title, oled_artist);
-    else if (oled_title[0])
-        safe_str(out, out_len, oled_title);
-    else if (oled_artist[0])
-        safe_str(out, out_len, oled_artist);
-    else if (oled_file[0])
-        safe_str(out, out_len, oled_file);
-    else
-        safe_str(out, out_len, "NOW PLAYING");
-}
-
-static int dashboard_footer_text_is_marquee(const char *text) {
-    int available = DASHBOARD_FOOTER_X1 - DASHBOARD_FOOTER_X0 + 1;
-    return text5x7_ink_width(text ? text : "") > available;
-}
-
-static uint64_t weather_warning_display_duration_ms(const char *text) {
-    int width = text5x7_ink_width(text ? text : "");
-    int available = DASHBOARD_FOOTER_X1 - DASHBOARD_FOOTER_X0 + 1;
-    if (width <= available) return WEATHER_WARNING_MIN_DISPLAY_MS;
-
-    /* One exact marquee cycle. Never rotate or restart midway through a pass. */
-    uint64_t cycle_pixels = (uint64_t)width + DASHBOARD_MARQUEE_GAP_PX;
-    return (cycle_pixels * 1000u + DASHBOARD_MARQUEE_SPEED_PX_PER_SEC - 1u) /
-           DASHBOARD_MARQUEE_SPEED_PX_PER_SEC;
-}
-
-static int weather_warning_next_text(
-    const struct weather_dashboard_snapshot *weather,
-    const char *current_text,
-    char *out,
-    size_t out_len
-) {
-    if (!out || out_len == 0) return 0;
-    out[0] = '\0';
-    if (!weather || weather->warning_count <= 0) return 0;
-
-    int next_index = 0;
-    if (current_text && current_text[0]) {
-        for (int i = 0; i < weather->warning_count; i++) {
-            if (strcmp(weather->warning_descriptions[i], current_text) == 0) {
-                next_index = (i + 1) % weather->warning_count;
-                break;
-            }
+        if (message_line_width(font_file, px_size, test, scale) <= max_w || !line[0]) {
+            safe_str(line, sizeof(line), test);
+        } else {
+            safe_str(lines[count++], MESSAGE_LINE_CHARS, line);
+            if (count >= max_lines) return count;
+            safe_str(line, sizeof(line), tok);
         }
     }
 
-    safe_str(out, out_len, weather->warning_descriptions[next_index]);
-    return out[0] != '\0';
+    if (line[0] && count < max_lines) safe_str(lines[count++], MESSAGE_LINE_CHARS, line);
+    return count;
 }
 
-static int dashboard_weather_warning_state(
-    const struct weather_dashboard_snapshot *weather,
-    char *text,
-    size_t text_len,
-    uint64_t *started_ms
-) {
-    if (!text || text_len == 0) return 0;
+static int message_layout_params(char *font_file, size_t font_file_len, int *px_size, int *scale, int *use_ttf) {
+    if (font_file && font_file_len > 0) font_file[0] = '\0';
+    int font_size = 18;
 
-    uint64_t now_ms = monotonic_millis();
-    if (!g_weather_warning_display.text[0]) {
-        if (!weather_warning_next_text(
-                weather, "", g_weather_warning_display.text,
-                sizeof(g_weather_warning_display.text))) {
-            return 0;
-        }
-        g_weather_warning_display.started_ms = now_ms;
-        g_weather_warning_display.refresh_needed = 1;
-    } else {
-        uint64_t duration_ms = weather_warning_display_duration_ms(
-            g_weather_warning_display.text);
-        uint64_t elapsed_ms = now_ms >= g_weather_warning_display.started_ms
-            ? now_ms - g_weather_warning_display.started_ms : 0;
-
-        if (elapsed_ms >= duration_ms) {
-            char next_text[MP_WEATHER_WARNING_TEXT_MAX];
-            if (!weather_warning_next_text(
-                    weather, g_weather_warning_display.text,
-                    next_text, sizeof(next_text))) {
-                g_weather_warning_display.text[0] = '\0';
-                g_weather_warning_display.started_ms = 0;
-                g_weather_warning_display.refresh_needed = 1;
-                return 0;
-            }
-
-            safe_str(g_weather_warning_display.text,
-                     sizeof(g_weather_warning_display.text), next_text);
-            g_weather_warning_display.started_ms = now_ms;
-            g_weather_warning_display.refresh_needed = 1;
-        }
-    }
-
-    safe_str(text, text_len, g_weather_warning_display.text);
-    if (started_ms) *started_ms = g_weather_warning_display.started_ms;
-    return text[0] != '\0';
-}
-
-static int dashboard_footer_state(char *text, size_t text_len,
-                                  uint64_t *started_ms, int *is_marquee) {
-    if (!text || text_len == 0) return 0;
-    text[0] = '\0';
-    if (started_ms) *started_ms = 0;
-    if (is_marquee) *is_marquee = 0;
-
-    int audio_playing;
-    char audio_file[MUSIC_FILE_MAX];
-    char audio_title[MP_ID3_TEXT_MAX];
-    char audio_artist[MP_ID3_TEXT_MAX];
-    uint64_t audio_started_ms;
-    int bluetooth_audio_playing;
-    char bluetooth_audio_title[MP_ID3_TEXT_MAX];
-    char bluetooth_audio_artist[MP_ID3_TEXT_MAX];
-    uint64_t bluetooth_audio_started_ms;
-    int bluetooth_pairing_passkey_active;
-    char bluetooth_pairing_passkey[MP_IPC_BLUETOOTH_PASSKEY_MAX];
     pthread_mutex_lock(&g_state.lock);
-    audio_playing = g_state.audio_playing;
-    safe_str(audio_file, sizeof(audio_file), g_state.audio_file);
-    safe_str(audio_title, sizeof(audio_title), g_state.audio_title);
-    safe_str(audio_artist, sizeof(audio_artist), g_state.audio_artist);
-    audio_started_ms = g_state.audio_scroll_started_ms;
-    bluetooth_audio_playing = g_state.bluetooth_audio_playing;
-    safe_str(bluetooth_audio_title, sizeof(bluetooth_audio_title), g_state.bluetooth_audio_title);
-    safe_str(bluetooth_audio_artist, sizeof(bluetooth_audio_artist), g_state.bluetooth_audio_artist);
-    bluetooth_audio_started_ms = g_state.bluetooth_audio_scroll_started_ms;
-    bluetooth_pairing_passkey_active = g_state.bluetooth_pairing_passkey_active;
-    safe_str(bluetooth_pairing_passkey, sizeof(bluetooth_pairing_passkey),
-             g_state.bluetooth_pairing_passkey);
+    if (font_file && font_file_len > 0) {
+        if (g_state.oled_font_file[0])
+            safe_str(font_file, font_file_len, g_state.oled_font_file);
+        else if (g_state.oled_font == SYSTEM_DEFAULT_FONT_ID)
+            safe_str(font_file, font_file_len, LEGACY_SYSTEM_DEFAULT_FONT_KEY);
+    }
+    font_size = g_state.oled_font_size;
     pthread_mutex_unlock(&g_state.lock);
 
-    /* Pairing confirmation is time-sensitive and temporarily owns the footer. */
-    if (bluetooth_pairing_passkey_active && bluetooth_pairing_passkey[0]) {
-        snprintf(text, text_len, "PAIR %s", bluetooth_pairing_passkey);
-    } else if (audio_playing) {
-        dashboard_audio_display(text, text_len, audio_title, audio_artist, audio_file);
-        if (started_ms) *started_ms = audio_started_ms;
-    } else if (bluetooth_audio_playing) {
-        /* Use the exact local-MP3 title/artist formatter and marquee rules. */
-        dashboard_audio_display(text, text_len, bluetooth_audio_title,
-                                bluetooth_audio_artist, "");
-        if (started_ms) *started_ms = bluetooth_audio_started_ms;
-    } else {
-        struct weather_dashboard_snapshot weather;
-        memset(&weather, 0, sizeof(weather));
-        weather_snapshot(&weather);
-        (void)dashboard_weather_warning_state(
-            &weather, text, text_len, started_ms);
+    if (font_size > MESSAGE_TTF_MAX_PX) font_size = MESSAGE_TTF_MAX_PX;
+    if (font_size < MESSAGE_TTF_MIN_PX) font_size = MESSAGE_TTF_MIN_PX;
+
+    if (px_size) *px_size = font_size;
+    if (scale) *scale = MESSAGE_FALLBACK_SCALE;
+    if (use_ttf) *use_ttf = (font_file && font_file[0] != '\0');
+    return 0;
+}
+
+static int message_fits_display(const char *message, char *reason, size_t reason_len) {
+    if (reason && reason_len > 0) reason[0] = '\0';
+    if (!message || !*message) return 1;
+
+    int len = (int)strlen(message);
+    if (len > MESSAGE_INPUT_MAX_CHARS) {
+        if (reason && reason_len > 0) snprintf(reason, reason_len, "Message is too long. Maximum is %d characters.", MESSAGE_INPUT_MAX_CHARS);
+        return 0;
     }
 
-    if (!text[0]) return 0;
-    if (is_marquee) *is_marquee = dashboard_footer_text_is_marquee(text);
+    char font_file[128];
+    int px_size = 18;
+    int scale = MESSAGE_FALLBACK_SCALE;
+    int use_ttf = 0;
+    message_layout_params(font_file, sizeof(font_file), &px_size, &scale, &use_ttf);
+
+    char word_check[192];
+    safe_str(word_check, sizeof(word_check), message);
+    char *saveptr = NULL;
+    for (char *tok = strtok_r(word_check, " ", &saveptr); tok; tok = strtok_r(NULL, " ", &saveptr)) {
+        if (message_line_width(use_ttf ? font_file : "", px_size, tok, scale) > MESSAGE_TEXT_W) {
+            if (reason && reason_len > 0) snprintf(reason, reason_len, "A word is too long to fit in the message area.");
+            return 0;
+        }
+    }
+
+    char lines[MESSAGE_MAX_LINES + 1][MESSAGE_LINE_CHARS];
+    memset(lines, 0, sizeof(lines));
+    int n = wrap_message_lines(use_ttf ? font_file : "", px_size, message,
+                               MESSAGE_TEXT_W, lines, MESSAGE_MAX_LINES + 1, scale);
+    if (n > MESSAGE_MAX_LINES) {
+        if (reason && reason_len > 0) snprintf(reason, reason_len, "Message needs more than %d OLED lines.", MESSAGE_MAX_LINES);
+        return 0;
+    }
+
+    const int line_gap = use_ttf ? 1 : 2;
+    int total_h = line_gap * (n > 0 ? n - 1 : 0);
+    for (int i = 0; i < n; i++) {
+        struct ttf_line_metrics metrics;
+        memset(&metrics, 0, sizeof(metrics));
+        if (use_ttf && with_ttf_line_metrics(font_file, px_size, lines[i], &metrics) == 0) {
+            if (metrics.ascent <= 0) metrics.ascent = px_size;
+        } else {
+            metrics.ascent = 7 * scale;
+            metrics.descent = 0;
+        }
+        total_h += metrics.ascent + metrics.descent;
+    }
+    if (total_h > MESSAGE_TEXT_H) {
+        if (reason && reason_len > 0) snprintf(reason, reason_len, "Message is too tall for the compact text area.");
+        return 0;
+    }
+
     return 1;
 }
 
-static void draw_dashboard_footer(const struct tm *tmv) {
-    char footer_text[MP_ID3_TEXT_MAX * 2 + 4];
-    uint64_t started_ms = 0;
-    if (dashboard_footer_state(footer_text, sizeof(footer_text), &started_ms, NULL)) {
-        draw_dashboard_marquee_line(footer_text, started_ms);
-        return;
-    }
+static int render_message_screen_file(const char *image_file, int image_bedtime, const char *message, int flush_to_oled) {
+    if (!safe_image_filename(image_file)) image_file = "";
+    if (!message) message = "";
 
-    static const char *day_names[] = {"SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"};
-    static const char *month_names[] = {"JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"};
-    int wday = tmv && tmv->tm_wday >= 0 && tmv->tm_wday <= 6 ? tmv->tm_wday : 0;
-    int month = tmv && tmv->tm_mon >= 0 && tmv->tm_mon <= 11 ? tmv->tm_mon : 0;
-    int day = tmv ? tmv->tm_mday : 1;
-    char date_text[24];
-    snprintf(date_text, sizeof(date_text), "%s, %s %d", day_names[wday], month_names[month], day);
-    draw_text5x7_centered(DASHBOARD_FOOTER_X0, DASHBOARD_FOOTER_X1,
-                          DASHBOARD_CLOCK_DATE_Y, date_text, 11);
-}
-
-static int dashboard_footer_refresh_active(void) {
-    char footer_text[MP_ID3_TEXT_MAX * 2 + 4];
-    uint64_t started_ms = 0;
-    int marquee = 0;
-    int has_footer = dashboard_footer_state(
-        footer_text, sizeof(footer_text), &started_ms, &marquee);
-    int refresh_needed = g_weather_warning_display.refresh_needed;
-    g_weather_warning_display.refresh_needed = 0;
-    return refresh_needed || (has_footer && marquee);
-}
-
-static void refresh_dashboard_footer(void) {
-    time_t now = time(NULL);
-    struct tm tmv;
-    localtime_r(&now, &tmv);
-    oled_fill_rect(WEATHER_LEFT_X0, DASHBOARD_CLOCK_DATE_Y,
-                   WEATHER_LEFT_X1 - WEATHER_LEFT_X0, 7, 0);
-    draw_dashboard_footer(&tmv);
-    (void)oled_flush_region_bytes(0, (WEATHER_LEFT_X1 - 1) / 2,
-                                  DASHBOARD_CLOCK_DATE_Y,
-                                  DASHBOARD_CLOCK_DATE_Y + 6);
-}
-
-static int collect_music_files(char files[][ASSET_LIST_NAME_MAX], int max_files) {
-    return scan_asset_files(MUSIC_DIR, ASSET_LIST_MUSIC_MP3, files, max_files);
-}
-
-static void draw_weather_dashboard_screen(void) {
-    time_t now = time(NULL);
-    g_dashboard_tick_cache.valid = 0;
-    struct tm tmv;
-    localtime_r(&now, &tmv);
-
-    int clock_24h_mode;
-    int upper_font_size;
-    int alarm_on = 0;
-    char font_file[128];
-    char inside_font_file[128];
     pthread_mutex_lock(&g_state.lock);
-    clock_24h_mode = g_state.clock_24h_mode;
-    upper_font_size = clamp_int(g_state.oled_font_size, 18, 72);
-    safe_str(font_file, sizeof(font_file), g_state.oled_font_file);
-    safe_str(inside_font_file, sizeof(inside_font_file), g_state.inside_font_file);
-    for (int i = 0; i < MAX_ALARMS; i++) {
-        if (g_state.alarms[i].enabled && g_state.alarms[i].weekdays) {
-            alarm_on = 1;
-            break;
-        }
-    }
+    char font_file[128];
+    int font_size = g_state.oled_font_size;
+    if (g_state.oled_font_file[0])
+        safe_str(font_file, sizeof(font_file), g_state.oled_font_file);
+    else if (g_state.oled_font == SYSTEM_DEFAULT_FONT_ID)
+        safe_str(font_file, sizeof(font_file), LEGACY_SYSTEM_DEFAULT_FONT_KEY);
+    else
+        font_file[0] = '\0';
     pthread_mutex_unlock(&g_state.lock);
-
-    struct weather_dashboard_snapshot weather;
-    memset(&weather, 0, sizeof(weather));
-    weather_snapshot(&weather);
-
-    struct room_sensor_snapshot room;
-    memset(&room, 0, sizeof(room));
-    room_sensor_snapshot(&room);
-
-    int hour = tmv.tm_hour;
-    if (!clock_24h_mode) {
-        if (hour == 0) hour = 12;
-        else if (hour > 12) hour -= 12;
-    }
 
     oled_clear_fb(0);
 
-    for (size_t i = 0; i < sizeof(weather_separators) / sizeof(weather_separators[0]); i++)
-        oled_draw_line(weather_separators[i], 3, weather_separators[i], 60, 7);
-
-    char header_label[96];
-    make_weather_header_label(weather.location, alarm_on, header_label, sizeof(header_label));
-
-    uint8_t colon_level = clock_colon_blink_level();
-    (void)draw_dashboard_time_layer(hour, tmv.tm_min, clock_24h_mode,
-                                    font_file, upper_font_size, colon_level);
-    build_dashboard_tick_cache(hour, tmv.tm_min, clock_24h_mode,
-                               font_file, upper_font_size);
-
-    if (header_label[0]) {
-        int header_x = weather_compact_text_optical_x(
-            header_label, dashboard_clock_center_x());
-        draw_weather_compact_text(header_x, DASHBOARD_LOCATION_Y, header_label, 11);
+    if (!message[0]) {
+        if (!image_file[0] ||
+            draw_image_region_by_file(image_file, image_bedtime ? 1 : 0,
+                                      MESSAGE_IMAGE_X, MESSAGE_IMAGE_Y,
+                                      MESSAGE_IMAGE_WIDTH, MESSAGE_IMAGE_HEIGHT) != 0) {
+            draw_text5x7(MESSAGE_IMAGE_X + 4, 28, 1, "IMG?", 4);
+        }
+        if (flush_to_oled) oled_flush_full();
+        return 0;
     }
 
-    draw_dashboard_seconds_position_line(tmv.tm_sec);
+    /* Preserve the normal 96x48 clock artwork without resampling it into a
+       smaller message thumbnail. Message text uses its own compact viewport
+       and font range beside the image. */
+    if (!image_file[0] ||
+        draw_image_region_by_file(image_file, image_bedtime ? 1 : 0,
+                                  MESSAGE_IMAGE_X, MESSAGE_IMAGE_Y,
+                                  MESSAGE_IMAGE_WIDTH, MESSAGE_IMAGE_HEIGHT) != 0) {
+        draw_text5x7(MESSAGE_IMAGE_X + 4, 28, 1, "IMG?", 4);
+    }
 
-    draw_dashboard_footer(&tmv);
+    const int text_x = MESSAGE_TEXT_X;
+    const int text_y = MESSAGE_TEXT_Y;
+    const int text_w = MESSAGE_TEXT_W;
+    const int text_h = MESSAGE_TEXT_H;
+    const int max_lines = MESSAGE_MAX_LINES;
+    char lines[MESSAGE_MAX_LINES][MESSAGE_LINE_CHARS];
+    memset(lines, 0, sizeof(lines));
 
-    for (int i = 0; i < MP_WEATHER_FORECAST_SLOTS; i++) {
-        int x0 = weather_panel_x0[i];
-        int x1 = weather_panel_x1[i];
-        int cx = (x0 + x1) / 2;
-        int is_room = weather.slots[i].kind == MP_WEATHER_SLOT_ROOM;
-        int is_today = weather.slots[i].kind == MP_WEATHER_SLOT_TODAY;
-        uint8_t label_level = is_room ? 15 : 11;
-        uint8_t temperature_level = is_room ? 15 : 13;
+    int ttf_px = font_size;
+    if (ttf_px > MESSAGE_TTF_MAX_PX) ttf_px = MESSAGE_TTF_MAX_PX;
+    if (ttf_px < MESSAGE_TTF_MIN_PX) ttf_px = MESSAGE_TTF_MIN_PX;
 
-        char label[8];
-        if (is_room) {
-            safe_str(label, sizeof(label), "INSIDE");
+    int scale = MESSAGE_FALLBACK_SCALE;
+    int use_ttf = font_file[0] != '\0';
+    int n = wrap_message_lines(use_ttf ? font_file : "", ttf_px, message, text_w, lines, max_lines, scale);
+    if (n <= 0) {
+        safe_str(lines[0], sizeof(lines[0]), "Hello");
+        n = 1;
+    }
+
+    struct ttf_line_metrics layout[MESSAGE_MAX_LINES];
+    memset(layout, 0, sizeof(layout));
+    const int line_gap = use_ttf ? 1 : 2;
+    int total_h = line_gap * (n - 1);
+
+    for (int i = 0; i < n; i++) {
+        if (use_ttf && with_ttf_line_metrics(font_file, ttf_px, lines[i], &layout[i]) == 0) {
+            if (layout[i].ascent <= 0) layout[i].ascent = ttf_px;
         } else {
-            safe_str(label, sizeof(label), weather.slots[i].label);
-            if (!label[0])
-                safe_str(label, sizeof(label),
-                         mp_weather_slot_default_label(weather.slots[i].kind));
+            int fallback_scale = use_ttf ? 1 : scale;
+            layout[i].width = text5x7_width(lines[i], fallback_scale);
+            layout[i].ascent = 7 * fallback_scale;
+            layout[i].descent = 0;
         }
-        for (char *p = label; *p; p++) *p = (char)toupper((unsigned char)*p);
-        draw_text5x7_centered(x0 + 2, x1 - 2, 3, label, label_level);
+        total_h += layout[i].ascent + layout[i].descent;
+    }
 
-        if (is_room) {
-            draw_room_temperature_panel(
-                x0,
-                x1,
-                inside_font_file[0] ? inside_font_file : font_file,
-                upper_font_size,
-                &room
-            );
-        } else if (is_today) {
-            draw_weather_today_panel(x0, x1, &weather.slots[i]);
-        } else {
-            if (draw_weather_icon_asset(i, cx, WEATHER_ICON_CENTER_Y) != 0)
-                draw_weather_icon_missing(cx, WEATHER_ICON_CENTER_Y);
-            draw_weather_temperature_precip_centered(
-                x0 + 1,
-                x1 - 1,
-                WEATHER_PANEL_LOWER_ROW_Y,
-                weather.slots[i].temperature_c,
-                weather.slots[i].temperature_available,
-                weather.slots[i].precipitation_probability_percent,
-                temperature_level
-            );
-            if (weather.slots[i].date_label[0]) {
-                int date_width = weather_compact_text_width(weather.slots[i].date_label);
-                int date_x = x0 + ((x1 - x0 + 1 - date_width) / 2);
-                draw_weather_compact_text(date_x, 56, weather.slots[i].date_label, 10);
+    int line_y = text_y + (text_h - total_h) / 2;
+    if (line_y < text_y) line_y = text_y;
+
+    for (int i = 0; i < n; i++) {
+        int line_x = text_x + (text_w - layout[i].width) / 2;
+        if (line_x < text_x) line_x = text_x;
+
+        if (use_ttf) {
+            int baseline_y = line_y + layout[i].ascent;
+            if (draw_truetype_line_cached_baseline(font_file, ttf_px, lines[i],
+                                                   layout[i].min_x, line_x, baseline_y) != 0) {
+                int fallback_w = text5x7_width(lines[i], 1);
+                int fallback_x = text_x + (text_w - fallback_w) / 2;
+                if (fallback_x < text_x) fallback_x = text_x;
+                draw_text5x7(fallback_x, line_y, 1, lines[i], 15);
             }
+        } else {
+            draw_text5x7(line_x, line_y, scale, lines[i], 15);
         }
+
+        line_y += layout[i].ascent + layout[i].descent + line_gap;
     }
 
-
-    (void)oled_flush();
+    if (flush_to_oled) oled_flush_full();
+    return 0;
 }
 
+
+static int draw_message_screen_file(const char *image_file, int image_bedtime, const char *message) {
+    return render_message_screen_file(image_file, image_bedtime, message, 1);
+}
+
+
+/* ---------------- Audio ---------------- */
 
 struct audio_play_request {
     char path[512];
     char file[MUSIC_FILE_MAX];
     int start_volume;
     int end_volume;
-    int use_ramp;
-    int follow_global_volume; /* normal music tracks follow live GUI/API volume changes */
+    int alarm_mode;
+    int notification_mode;
 };
 
-static int choose_random_music_file(char *out, size_t out_len) {
-    if (!out || out_len == 0) return -1;
-    out[0] = '\0';
+static void oled_filter_metadata_text(const char *input, char *output, size_t output_len) {
+    if (!output || output_len == 0) return;
+    output[0] = '\0';
+    if (!input || !*input) return;
 
-    char files[ASSET_LIST_MAX_FILES][ASSET_LIST_NAME_MAX];
-    int count = collect_music_files(files, ASSET_LIST_MAX_FILES);
-    if (count <= 0) return -1;
+    const unsigned char *cursor = (const unsigned char *)input;
+    size_t used = 0;
+    int previous_was_space = 1;
 
-    safe_str(out, out_len, files[rand() % count]);
-    return 0;
+    while (*cursor) {
+        const unsigned char *start = cursor;
+        uint32_t cp = utf8_next_codepoint(&cursor);
+
+        /* Combining marks have no standalone glyph and should not create gaps. */
+        if (cp >= 0x0300 && cp <= 0x036f) continue;
+
+        /* Unsupported code points would render as the fallback question mark. */
+        if (font5x7_glyph(cp) == font5x7_unknown) continue;
+
+        if (cp == ' ' || cp == 0x00a0) {
+            if (previous_was_space) continue;
+            if (used + 1 >= output_len) break;
+            output[used++] = ' ';
+            previous_was_space = 1;
+            continue;
+        }
+
+        size_t bytes = (size_t)(cursor - start);
+        if (bytes == 0 || used + bytes >= output_len) break;
+        memcpy(output + used, start, bytes);
+        used += bytes;
+        previous_was_space = 0;
+    }
+
+    while (used > 0 && output[used - 1] == ' ') used--;
+    output[used] = '\0';
+}
+
+static void song_metadata_for_file(const char *path, const char *file,
+                                   char *title, size_t title_len,
+                                   char *artist, size_t artist_len,
+                                   char *display, size_t display_len) {
+    struct mp_id3_metadata metadata;
+    memset(&metadata, 0, sizeof(metadata));
+    (void)mp_read_id3_metadata(path, &metadata);
+    if (!metadata.title[0]) mp_title_from_filename(file, metadata.title, sizeof(metadata.title));
+    safe_str(title, title_len, metadata.title);
+    safe_str(artist, artist_len, metadata.artist);
+
+    char oled_title[MP_ID3_TEXT_MAX];
+    char oled_artist[MP_ID3_TEXT_MAX];
+    oled_filter_metadata_text(metadata.title, oled_title, sizeof(oled_title));
+    oled_filter_metadata_text(metadata.artist, oled_artist, sizeof(oled_artist));
+
+    char combined[MP_ID3_TEXT_MAX * 2 + 4];
+    if (oled_title[0] && oled_artist[0])
+        snprintf(combined, sizeof(combined), "%s - %s", oled_title, oled_artist);
+    else if (oled_title[0])
+        safe_str(combined, sizeof(combined), oled_title);
+    else if (oled_artist[0])
+        safe_str(combined, sizeof(combined), oled_artist);
+    else
+        safe_str(combined, sizeof(combined), "NOW PLAYING");
+    safe_str(display, display_len, combined);
+}
+
+static void clear_audio_metadata_locked(void) {
+    g_state.audio_title[0] = '\0';
+    g_state.audio_artist[0] = '\0';
+    g_state.audio_display[0] = '\0';
+    g_state.audio_scroll_started_ms = 0;
+}
+
+static int audio_is_alarm_session(void) {
+    int alarm_mode;
+    pthread_mutex_lock(&g_audio.lock);
+    alarm_mode = g_audio.running && g_audio.alarm_mode;
+    pthread_mutex_unlock(&g_audio.lock);
+    return alarm_mode;
 }
 
 static int audio_should_stop(void) {
@@ -3622,7 +3782,55 @@ static int audio_write_pcm(snd_pcm_t *pcm, unsigned char *buf, size_t bytes, int
     return 0;
 }
 
-static void clear_audio_metadata_locked(void);
+static int audio_file_playable(const char *path) {
+    int err = MPG123_OK;
+    mpg123_handle *mh = mpg123_new(NULL, &err);
+    if (!mh) return 0;
+    mpg123_param(mh, MPG123_ADD_FLAGS, MPG123_QUIET, 0.0);
+    int ok = 0;
+    if (mpg123_open(mh, path) == MPG123_OK) {
+        long rate = 0;
+        int channels = 0;
+        int enc = 0;
+        if (mpg123_getformat(mh, &rate, &channels, &enc) == MPG123_OK &&
+            rate > 0 && channels >= 1 && channels <= 2) ok = 1;
+        mpg123_close(mh);
+    }
+    mpg123_delete(mh);
+    return ok;
+}
+
+static int choose_playable_library(const char *dir, const char *requested,
+                                   char *file, size_t file_len,
+                                   char *path, size_t path_len) {
+    if (!dir || !*dir || !file || !path || file_len == 0 || path_len == 0) return -1;
+    if (requested && *requested && safe_asset_filename(requested) && has_mp3_ext(requested)) {
+        safe_str(file, file_len, requested);
+        int n = snprintf(path, path_len, "%s/%s", dir, file);
+        if (n > 0 && (size_t)n < path_len && access(path, R_OK) == 0 && audio_file_playable(path)) return 0;
+    }
+
+    char files[ASSET_LIST_MAX_FILES][ASSET_LIST_NAME_MAX];
+    int count = scan_asset_files(dir, ASSET_LIST_MUSIC_MP3, files, ASSET_LIST_MAX_FILES);
+    if (count <= 0) return -1;
+    int first = rand() % count;
+    for (int offset = 0; offset < count; offset++) {
+        safe_str(file, file_len, files[(first + offset) % count]);
+        int n = snprintf(path, path_len, "%s/%s", dir, file);
+        if (n > 0 && (size_t)n < path_len && access(path, R_OK) == 0 && audio_file_playable(path)) return 0;
+    }
+    return -1;
+}
+
+static int choose_playable_uploaded_music(const char *requested, char *file, size_t file_len,
+                                          char *path, size_t path_len) {
+    return choose_playable_library(MUSIC_DIR, requested, file, file_len, path, path_len);
+}
+
+static int choose_playable_story(const char *requested, char *file, size_t file_len,
+                                 char *path, size_t path_len) {
+    return choose_playable_library(STORY_DIR, requested, file, file_len, path, path_len);
+}
 
 static int open_audio_pcm(snd_pcm_t **pcm, char *device_name, size_t device_name_len) {
     if (!pcm || !device_name || device_name_len == 0) return -EINVAL;
@@ -3686,21 +3894,18 @@ static void *audio_thread_main(void *arg) {
     int channels = 0;
     int enc = 0;
     off_t total_samples = 0;
-    off_t played_samples = 0;
     double ramp_seconds = 0.0;
     struct timespec ramp_start_ts;
     memset(&ramp_start_ts, 0, sizeof(ramp_start_ts));
 
     mh = mpg123_new(NULL, &err);
     if (!mh) goto done;
-
     long decoder_flags = MPG123_QUIET;
 #if MP_AUDIO_FORCE_STEREO
     /* The H2+/H3 I2S path requires a standard two-slot frame. */
     decoder_flags |= MPG123_FORCE_STEREO;
 #endif
     mpg123_param(mh, MPG123_ADD_FLAGS, decoder_flags, 0.0);
-
     if (mpg123_open(mh, req->path) != MPG123_OK) goto done;
     if (mpg123_getformat(mh, &rate, &channels, &enc) != MPG123_OK) goto done;
     if (channels < 1 || channels > 2 || rate <= 0) goto done;
@@ -3708,34 +3913,17 @@ static void *audio_thread_main(void *arg) {
     mpg123_format_none(mh);
     mpg123_format(mh, rate, channels, MPG123_ENC_SIGNED_16);
 
-    /*
-       Scan once so VBR files get a useful sample length for the alarm ramp.
-       We compute seconds from decoded PCM frames, then ramp by real playback time.
-       That is more reliable than tying volume changes only to decoder position.
-    */
-    if (req->use_ramp) {
+    if (req->alarm_mode) {
         if (mpg123_scan(mh) == MPG123_OK) {
             total_samples = mpg123_length(mh);
-            mpg123_seek(mh, 0, SEEK_SET);
+            (void)mpg123_seek(mh, 0, SEEK_SET);
         } else {
             total_samples = mpg123_length(mh);
         }
-        if (total_samples < 0) total_samples = 0;
-        if (total_samples > 0 && rate > 0) {
-            ramp_seconds = (double)total_samples / (double)rate;
-        }
+        if (total_samples > 0 && rate > 0) ramp_seconds = (double)total_samples / (double)rate;
         if (ramp_seconds < 1.0) ramp_seconds = 60.0;
         clock_gettime(CLOCK_MONOTONIC, &ramp_start_ts);
         alarm_volume_state_set(1, req->start_volume);
-        fprintf(stderr,
-                "alarm ramp: file=%s start=%d end=%d duration=%.1fs alarm-volume-overrides-global\n",
-                req->file,
-                req->start_volume,
-                req->end_volume,
-                ramp_seconds);
-    } else {
-        total_samples = mpg123_length(mh);
-        if (total_samples < 0) total_samples = 0;
     }
 
     char pcm_device[64];
@@ -3751,70 +3939,42 @@ static void *audio_thread_main(void *arg) {
                            (unsigned int)channels,
                            (unsigned int)rate,
                            1,
-                           300000) < 0) {
-        goto done;
-    }
+                           300000) < 0) goto done;
 
     const size_t buf_size = 8192;
     buf = malloc(buf_size);
     if (!buf) goto done;
 
-    if (req->use_ramp) {
+    if (req->alarm_mode) {
         pthread_mutex_lock(&g_state.lock);
         g_state.last_successful_alarm = (long long)time(NULL);
         pthread_mutex_unlock(&g_state.lock);
         save_config();
-        app_log("alarm", "Alarm audio started: %s; repeats until dismissed or the 30-minute safety limit", req->file);
+        app_log("alarm", "Alarm audio started: %s; loops until touch or 30-minute limit", req->file);
     }
 
     while (!audio_should_stop()) {
         size_t done_bytes = 0;
         int r = mpg123_read(mh, buf, buf_size, &done_bytes);
         if (done_bytes > 0) {
-            int frame_bytes = channels * (int)sizeof(int16_t);
-            off_t frames = (off_t)(done_bytes / (size_t)frame_bytes);
             int volume = req->start_volume;
-
-            /*
-             * Normal music follows the current global volume for every decoded
-             * PCM buffer. Previously the volume was copied only when playback
-             * started, so saving a new GUI volume while a song was playing had
-             * no audible effect until the next track.
-             *
-             * Alarm ramps and notification chimes deliberately do not set this
-             * flag, preserving their independent volume behavior.
-             */
-            if (req->follow_global_volume) {
-                pthread_mutex_lock(&g_state.lock);
-                volume = clamp_int(g_state.global_volume, 0, 100);
-                pthread_mutex_unlock(&g_state.lock);
-            }
-
-            if (req->use_ramp && ramp_seconds > 0.0) {
+            if (req->alarm_mode && ramp_seconds > 0.0) {
                 struct timespec now_ts;
                 clock_gettime(CLOCK_MONOTONIC, &now_ts);
                 double elapsed = (double)(now_ts.tv_sec - ramp_start_ts.tv_sec) +
                                  ((double)(now_ts.tv_nsec - ramp_start_ts.tv_nsec) / 1000000000.0);
                 if (elapsed < 0.0) elapsed = 0.0;
                 double t = elapsed / ramp_seconds;
-                if (t < 0.0) t = 0.0;
                 if (t > 1.0) t = 1.0;
-                volume = req->start_volume + (int)((double)(req->end_volume - req->start_volume) * t + 0.5);
-            } else if (req->use_ramp && total_samples > 0) {
-                off_t pos = played_samples;
-                if (pos < 0) pos = 0;
-                if (pos > total_samples) pos = total_samples;
-                volume = req->start_volume + (int)(((long long)(req->end_volume - req->start_volume) * (long long)pos) / (long long)total_samples);
+                volume = req->start_volume +
+                    (int)((double)(req->end_volume - req->start_volume) * t + 0.5);
+                alarm_volume_state_set(1, volume);
             }
-
-            if (req->use_ramp) alarm_volume_state_set(1, volume);
             audio_scale_s16(buf, done_bytes, volume);
             if (audio_write_pcm(pcm, buf, done_bytes, channels) != 0) break;
-            played_samples += frames;
         }
         if (r == MPG123_DONE) {
-            if (req->use_ramp && !audio_should_stop() && mpg123_seek(mh, 0, SEEK_SET) >= 0) {
-                played_samples = 0;
+            if (req->alarm_mode && !audio_should_stop() && mpg123_seek(mh, 0, SEEK_SET) >= 0) {
                 continue;
             }
             break;
@@ -3841,25 +4001,38 @@ done:
     timed_out = g_audio.timed_out;
     pthread_mutex_unlock(&g_audio.lock);
 
-    if (req->use_ramp) {
+    if (req->alarm_mode) {
         alarm_volume_state_set(0, 0);
         if (timed_out) app_log("alarm", "Alarm stopped after the 30-minute safety limit");
     }
 
-    pthread_mutex_lock(&g_state.lock);
-    g_state.audio_playing = 0;
-    g_state.audio_file[0] = '\0';
-    clear_audio_metadata_locked();
-    g_state.display_dirty = 1;
-    pthread_mutex_unlock(&g_state.lock);
+    if (!req->notification_mode) {
+        uint64_t ended_ms = monotonic_millis();
+        pthread_mutex_lock(&g_state.lock);
+        int was_story = g_state.story_playing;
+        uint64_t story_intro_until_ms = g_state.story_intro_until_ms;
+        g_state.audio_playing = 0;
+        g_state.audio_file[0] = '\0';
+        g_state.story_playing = 0;
+        if (was_story && ended_ms < story_intro_until_ms) {
+            /* Preserve the startup splash until its scheduled end. This prevents
+               a start-fail or immediate thread exit from wiping the Story Mode
+               text before the OLED loop has held it onscreen. */
+            g_state.story_title_until_ms = story_intro_until_ms;
+        } else {
+            g_state.story_intro_until_ms = 0;
+            g_state.story_title_until_ms = 0;
+        }
+        clear_audio_metadata_locked();
+        g_state.display_dirty = 1;
+        pthread_mutex_unlock(&g_state.lock);
+    }
 
-    /* Publish completion only after all old playback state is cleared.
-       A waiting replacement track can then start without the exiting thread
-       erasing the new track's metadata. */
     pthread_mutex_lock(&g_audio.lock);
     g_audio.running = 0;
     g_audio.stop_requested = 0;
     g_audio.alarm_mode = 0;
+    g_audio.notification_mode = 0;
     g_audio.timed_out = 0;
     g_audio.alarm_deadline_ms = 0;
     g_audio.file[0] = '\0';
@@ -3870,39 +4043,39 @@ done:
     return NULL;
 }
 
-static void song_metadata_for_file(const char *path, const char *file,
-                                   char *title, size_t title_len,
-                                   char *artist, size_t artist_len) {
-    struct mp_id3_metadata metadata;
-    memset(&metadata, 0, sizeof(metadata));
-    (void)mp_read_id3_metadata(path, &metadata);
-    if (!metadata.title[0]) mp_title_from_filename(file, metadata.title, sizeof(metadata.title));
-    safe_str(title, title_len, metadata.title);
-    safe_str(artist, artist_len, metadata.artist);
-}
-
-static void clear_audio_metadata_locked(void) {
-    g_state.audio_title[0] = '\0';
-    g_state.audio_artist[0] = '\0';
-    g_state.audio_scroll_started_ms = 0;
-}
-
 static void audio_clear_visible_state(void) {
     alarm_volume_state_set(0, 0);
-
     pthread_mutex_lock(&g_state.lock);
     g_state.audio_playing = 0;
     g_state.audio_file[0] = '\0';
+    g_state.story_playing = 0;
+    g_state.story_intro_until_ms = 0;
+    g_state.story_title_until_ms = 0;
     clear_audio_metadata_locked();
     g_state.display_dirty = 1;
     pthread_mutex_unlock(&g_state.lock);
 }
 
-static void audio_request_stop(void) {
+static int audio_request_stop_internal(int allow_alarm) {
+    int requested = 0;
+    int notification_mode = 0;
     pthread_mutex_lock(&g_audio.lock);
-    if (g_audio.running) g_audio.stop_requested = 1;
+    if (g_audio.running && (!g_audio.alarm_mode || allow_alarm)) {
+        g_audio.stop_requested = 1;
+        notification_mode = g_audio.notification_mode;
+        requested = 1;
+    }
     pthread_mutex_unlock(&g_audio.lock);
-    audio_clear_visible_state();
+    if (requested && !notification_mode) audio_clear_visible_state();
+    return requested;
+}
+
+static int audio_request_stop(void) {
+    return audio_request_stop_internal(0);
+}
+
+static int audio_request_stop_from_touch(void) {
+    return audio_request_stop_internal(1);
 }
 
 static int audio_wait_stopped(unsigned int timeout_ms) {
@@ -3926,52 +4099,129 @@ static int audio_wait_stopped(unsigned int timeout_ms) {
     return stopped ? 0 : -1;
 }
 
-/*
- * Request-only stop for latency-sensitive callers such as IPC and touch.
- * The decoder thread publishes completion through g_audio.stopped.
- */
 static void audio_stop(void) {
-    audio_request_stop();
+    (void)audio_request_stop();
 }
 
-/*
- * Use only where the caller must know the old decoder has exited before it
- * can safely continue, such as track replacement and daemon shutdown.
- */
+static void audio_force_stop(void) {
+    (void)audio_request_stop_internal(1);
+}
+
 static int audio_stop_and_wait(unsigned int timeout_ms) {
-    audio_request_stop();
+    if (audio_is_alarm_session()) return -1;
+    (void)audio_request_stop();
     return audio_wait_stopped(timeout_ms);
 }
 
-static int audio_play_music_file(const char *music_file, int start_volume, int end_volume, int use_ramp) {
-    char safe_file[MUSIC_FILE_MAX];
-    char path[512];
+static int audio_force_stop_and_wait(unsigned int timeout_ms) {
+    audio_force_stop();
+    return audio_wait_stopped(timeout_ms);
+}
+
+static int audio_start_resolved_file(const char *path, const char *safe_file,
+                                     int start_volume, int end_volume, int alarm_mode,
+                                     int story_mode, int notification_mode) {
     char song_title[MP_ID3_TEXT_MAX];
     char song_artist[MP_ID3_TEXT_MAX];
-    int global_volume;
+    char song_display[SONG_METADATA_TEXT_MAX];
+
+    song_metadata_for_file(path, safe_file,
+                           song_title, sizeof(song_title),
+                           song_artist, sizeof(song_artist),
+                           song_display, sizeof(song_display));
+
+    start_volume = clamp_int(start_volume, 0, 100);
+    end_volume = clamp_int(end_volume, 0, 100);
+    if (!notification_mode && audio_stop_and_wait(3000u) != 0) return -3;
+
+    struct audio_play_request *req = calloc(1, sizeof(*req));
+    if (!req) return -1;
+    safe_str(req->path, sizeof(req->path), path);
+    safe_str(req->file, sizeof(req->file), safe_file);
+    req->start_volume = start_volume;
+    req->end_volume = end_volume;
+    req->alarm_mode = alarm_mode;
+    req->notification_mode = notification_mode ? 1 : 0;
+
+    pthread_mutex_lock(&g_audio.lock);
+    if (notification_mode && g_audio.running) {
+        pthread_mutex_unlock(&g_audio.lock);
+        free(req);
+        return -4;
+    }
+    g_audio.running = 1;
+    g_audio.stop_requested = 0;
+    g_audio.alarm_mode = alarm_mode;
+    g_audio.notification_mode = notification_mode ? 1 : 0;
+    g_audio.timed_out = 0;
+    g_audio.alarm_deadline_ms = alarm_mode
+        ? monotonic_millis() + (uint64_t)ALARM_MAX_DURATION_SECONDS * 1000u : 0;
+    safe_str(g_audio.file, sizeof(g_audio.file), safe_file);
+    pthread_mutex_unlock(&g_audio.lock);
+
+    if (!notification_mode) {
+        pthread_mutex_lock(&g_state.lock);
+        uint64_t display_started_ms = monotonic_millis();
+        g_state.audio_playing = 1;
+        safe_str(g_state.audio_file, sizeof(g_state.audio_file), safe_file);
+        safe_str(g_state.audio_title, sizeof(g_state.audio_title), song_title);
+        safe_str(g_state.audio_artist, sizeof(g_state.audio_artist), song_artist);
+        safe_str(g_state.audio_display, sizeof(g_state.audio_display), song_display);
+        g_state.story_playing = story_mode ? 1 : 0;
+        if (story_mode) {
+            g_state.story_intro_until_ms = display_started_ms + STORY_INTRO_SECONDS * 1000u;
+            g_state.story_title_until_ms = g_state.story_intro_until_ms + STORY_TITLE_SECONDS * 1000u;
+            g_state.audio_scroll_started_ms = g_state.story_intro_until_ms;
+        } else {
+            g_state.story_intro_until_ms = 0;
+            g_state.story_title_until_ms = 0;
+            g_state.audio_scroll_started_ms = display_started_ms;
+        }
+        if (story_mode || g_state.show_song_metadata) g_state.display_mode = 0;
+        g_state.display_dirty = 1;
+        pthread_mutex_unlock(&g_state.lock);
+    }
+    if (alarm_mode) alarm_volume_state_set(1, start_volume);
+
+    pthread_t tid;
+    if (pthread_create(&tid, NULL, audio_thread_main, req) != 0) {
+        pthread_mutex_lock(&g_audio.lock);
+        g_audio.running = 0;
+        g_audio.stop_requested = 0;
+        g_audio.alarm_mode = 0;
+        g_audio.notification_mode = 0;
+        g_audio.timed_out = 0;
+        g_audio.alarm_deadline_ms = 0;
+        g_audio.file[0] = '\0';
+        pthread_cond_broadcast(&g_audio.stopped);
+        pthread_mutex_unlock(&g_audio.lock);
+        if (!notification_mode) audio_clear_visible_state();
+        free(req);
+        return -1;
+    }
+    pthread_detach(tid);
+    return 0;
+}
+
+static int audio_play_music_file(const char *music_file, int start_volume, int end_volume, int use_ramp) {
+    char safe_file[MUSIC_FILE_MAX] = "";
+    char path[512] = "";
     int alarm_mode = use_ramp ? 1 : 0;
 
-    safe_file[0] = '\0';
-    path[0] = '\0';
-
-    if (music_file && *music_file && safe_asset_filename(music_file) && has_mp3_ext(music_file)) {
-        safe_str(safe_file, sizeof(safe_file), music_file);
-    } else {
-        (void)choose_random_music_file(safe_file, sizeof(safe_file));
+    if (!alarm_mode) {
+        int bedtime_music_enabled;
+        pthread_mutex_lock(&g_state.lock);
+        bedtime_music_enabled = g_state.bedtime_music_enabled;
+        start_volume = end_volume = clamp_int(g_state.global_volume, 0, 100);
+        pthread_mutex_unlock(&g_state.lock);
+        if (is_bedtime_now() && !bedtime_music_enabled) {
+            app_log("music", "Music request blocked during bedtime");
+            return -2;
+        }
     }
 
-    if (safe_file[0]) {
-        make_music_path(safe_file, path, sizeof(path));
-        if (access(path, R_OK) != 0) path[0] = '\0';
-    }
-
-    /*
-       The built-in alarm is deliberately stored outside the uploadable music
-       directory. It therefore remains available when the music library is
-       empty and cannot be removed through the music deletion endpoints.
-    */
-    if (!path[0]) {
-        if (!alarm_mode || access(DEFAULT_ALARM_PATH, R_OK) != 0) {
+    if (choose_playable_uploaded_music(music_file, safe_file, sizeof(safe_file), path, sizeof(path)) != 0) {
+        if (!alarm_mode || access(DEFAULT_ALARM_PATH, R_OK) != 0 || !audio_file_playable(DEFAULT_ALARM_PATH)) {
             app_log(alarm_mode ? "alarm" : "music", "No playable audio file is available");
             return -1;
         }
@@ -3980,137 +4230,43 @@ static int audio_play_music_file(const char *music_file, int start_volume, int e
         app_log("alarm", "Using protected built-in alarm sound");
     }
 
-    song_metadata_for_file(path, safe_file,
-                           song_title, sizeof(song_title),
-                           song_artist, sizeof(song_artist));
-
-    start_volume = clamp_int(start_volume, 0, 100);
-    end_volume = clamp_int(end_volume, 0, 100);
-
-    pthread_mutex_lock(&g_state.lock);
-    global_volume = clamp_int(g_state.global_volume, 0, 100);
-    pthread_mutex_unlock(&g_state.lock);
-
-    /*
-       Alarm playback intentionally ignores global volume.
-       Per-alarm start/end volumes are absolute 0..100 values so the OLED
-       indicator and the actual PCM sample scaling always match.
-       Normal/manual music playback still passes global_volume as start=end.
-    */
-    if (!use_ramp) {
-        start_volume = global_volume;
-        end_volume = global_volume;
-    }
-
-    if (audio_stop_and_wait(3000u) != 0) return -3;
-
-    struct audio_play_request *req = calloc(1, sizeof(*req));
-    if (!req) return -1;
-    safe_str(req->path, sizeof(req->path), path);
-    safe_str(req->file, sizeof(req->file), safe_file);
-    req->start_volume = clamp_int(start_volume, 0, 100);
-    req->end_volume = clamp_int(end_volume, 0, 100);
-    req->use_ramp = use_ramp ? 1 : 0;
-    req->follow_global_volume = use_ramp ? 0 : 1;
-
-    pthread_mutex_lock(&g_audio.lock);
-    g_audio.running = 1;
-    g_audio.stop_requested = 0;
-    g_audio.alarm_mode = alarm_mode;
-    g_audio.timed_out = 0;
-    g_audio.alarm_deadline_ms = alarm_mode
-        ? monotonic_millis() + (uint64_t)ALARM_MAX_DURATION_SECONDS * 1000u : 0;
-    safe_str(g_audio.file, sizeof(g_audio.file), safe_file);
-    pthread_mutex_unlock(&g_audio.lock);
-
-    pthread_mutex_lock(&g_state.lock);
-    g_state.audio_playing = 1;
-    safe_str(g_state.audio_file, sizeof(g_state.audio_file), safe_file);
-    safe_str(g_state.audio_title, sizeof(g_state.audio_title), song_title);
-    safe_str(g_state.audio_artist, sizeof(g_state.audio_artist), song_artist);
-    g_state.audio_scroll_started_ms = monotonic_millis();
-    g_state.display_dirty = 1;
-    pthread_mutex_unlock(&g_state.lock);
-
-    pthread_t tid;
-    if (pthread_create(&tid, NULL, audio_thread_main, req) != 0) {
-        pthread_mutex_lock(&g_audio.lock);
-        g_audio.running = 0;
-        g_audio.stop_requested = 0;
-        g_audio.alarm_mode = 0;
-        g_audio.timed_out = 0;
-        g_audio.alarm_deadline_ms = 0;
-        g_audio.file[0] = '\0';
-        pthread_cond_broadcast(&g_audio.stopped);
-        pthread_mutex_unlock(&g_audio.lock);
-        pthread_mutex_lock(&g_state.lock);
-        g_state.audio_playing = 0;
-        g_state.audio_file[0] = '\0';
-        clear_audio_metadata_locked();
-        g_state.display_dirty = 1;
-        pthread_mutex_unlock(&g_state.lock);
-        free(req);
-        return -1;
-    }
-    pthread_detach(tid);
-    return 0;
-
+    return audio_start_resolved_file(path, safe_file, start_volume, end_volume, alarm_mode, 0, 0);
 }
 
-/*
- * Start the protected Weather-warning chime without replacing music or an
- * alarm. This mirrors the kid-clock message notification behaviour: the
- * notification is skipped while any other audio session is active.
- */
-static int audio_play_weather_warning_chime(void) {
-    if (access(MESSAGE_CHIME_PATH, R_OK) != 0) return -1;
+static int audio_play_story_file(const char *story_file) {
+    char safe_file[MUSIC_FILE_MAX] = "";
+    char path[512] = "";
+    int enabled;
+    int volume;
+
+    pthread_mutex_lock(&g_state.lock);
+    enabled = g_state.story_mode_enabled;
+    volume = clamp_int(g_state.story_volume, 0, 100);
+    pthread_mutex_unlock(&g_state.lock);
+    if (!enabled) return -2;
+
+    if (choose_playable_story(story_file, safe_file, sizeof(safe_file), path, sizeof(path)) != 0) {
+        app_log("story", "No playable story is available");
+        return -1;
+    }
+    refresh_story_collage();
+    int result = audio_start_resolved_file(path, safe_file, volume, volume, 0, 1, 0);
+    if (result == 0) app_log("story", "Story started: %s at %d%% volume", safe_file, volume);
+    return result;
+}
+
+static int audio_play_message_chime(void) {
+    if (access(MESSAGE_CHIME_PATH, R_OK) != 0 || !audio_file_playable(MESSAGE_CHIME_PATH))
+        return -1;
 
     int volume;
     pthread_mutex_lock(&g_state.lock);
     volume = clamp_int(g_state.global_volume, 0, MESSAGE_CHIME_VOLUME_MAX);
     pthread_mutex_unlock(&g_state.lock);
 
-    struct audio_play_request *req = calloc(1, sizeof(*req));
-    if (!req) return -1;
-    safe_str(req->path, sizeof(req->path), MESSAGE_CHIME_PATH);
-    safe_str(req->file, sizeof(req->file), MESSAGE_CHIME_LABEL);
-    req->start_volume = volume;
-    req->end_volume = volume;
-    req->use_ramp = 0;
-    req->follow_global_volume = 0;
-
-    pthread_mutex_lock(&g_audio.lock);
-    if (g_audio.running) {
-        pthread_mutex_unlock(&g_audio.lock);
-        free(req);
-        return -4;
-    }
-    g_audio.running = 1;
-    g_audio.stop_requested = 0;
-    g_audio.alarm_mode = 0;
-    g_audio.timed_out = 0;
-    g_audio.alarm_deadline_ms = 0;
-    safe_str(g_audio.file, sizeof(g_audio.file), MESSAGE_CHIME_LABEL);
-    pthread_mutex_unlock(&g_audio.lock);
-
-    pthread_t tid;
-    if (pthread_create(&tid, NULL, audio_thread_main, req) != 0) {
-        pthread_mutex_lock(&g_audio.lock);
-        g_audio.running = 0;
-        g_audio.stop_requested = 0;
-        g_audio.alarm_mode = 0;
-        g_audio.timed_out = 0;
-        g_audio.alarm_deadline_ms = 0;
-        g_audio.file[0] = '\0';
-        pthread_cond_broadcast(&g_audio.stopped);
-        pthread_mutex_unlock(&g_audio.lock);
-        free(req);
-        return -1;
-    }
-    pthread_detach(tid);
-    return 0;
+    return audio_start_resolved_file(MESSAGE_CHIME_PATH, MESSAGE_CHIME_LABEL,
+                                     volume, volume, 0, 0, 1);
 }
-
 
 struct oled_network_diagnostics {
     char interface_name[IFNAMSIZ];
@@ -4256,9 +4412,12 @@ static int diagnostic_screen_active(void) {
 static int open_diagnostic_screen(void) {
     int opened = 0;
     pthread_mutex_lock(&g_state.lock);
-    if (!g_state.alarm_active && !g_state.audio_playing) {
+    /* Diagnostics are a display overlay and do not need to interrupt music or
+       Story Mode. Only an active alarm blocks the screen because the first
+       responsibility of the touch sensor is to dismiss that alarm. */
+    if (!g_state.alarm_active) {
         g_state.diagnostic_return_mode = g_state.display_mode;
-        if (g_state.diagnostic_return_mode < 0 || g_state.diagnostic_return_mode > 1)
+        if (g_state.diagnostic_return_mode < 0 || g_state.diagnostic_return_mode > 2)
             g_state.diagnostic_return_mode = 0;
         g_state.display_mode = 3;
         g_state.diagnostic_until = time(NULL) + DIAGNOSTIC_SCREEN_SECONDS;
@@ -4275,7 +4434,7 @@ static void close_diagnostic_screen(void) {
     pthread_mutex_lock(&g_state.lock);
     if (g_state.display_mode == 3) {
         int return_mode = g_state.diagnostic_return_mode;
-        if (return_mode < 0 || return_mode > 1) return_mode = 0;
+        if (return_mode == 2 && time(NULL) >= g_state.message_until) return_mode = 0;
         g_state.display_mode = return_mode;
         g_state.diagnostic_return_mode = 0;
         g_state.diagnostic_until = 0;
@@ -4401,6 +4560,9 @@ static void *touch_thread_main(void *arg) {
     int action_consumed = 0;
     int diagnostic_opened_this_press = 0;
     int diagnostic_exit_press = 0;
+    int story_locked_hold = 0;
+    int story_press_count = 0;
+    uint64_t story_window_started_ms = 0;
     uint64_t now_ms = monotonic_millis();
     uint64_t raw_changed_ms = now_ms;
     uint64_t pressed_ms = stable ? now_ms : 0;
@@ -4417,36 +4579,112 @@ static void *touch_thread_main(void *arg) {
             raw_changed_ms = now_ms;
         }
 
+        if (story_touch_input_locked(now_ms)) {
+            if (current != stable && now_ms - raw_changed_ms >= TOUCH_DEBOUNCE_MS) {
+                stable = current;
+                touch_set_state(1, stable);
+                update_led_scene();
+            }
+
+            /* Ignore ordinary touch actions during the Story Mode intro and
+               title, but retain a continuous hold so the eight-second network
+               diagnostics gesture can complete without requiring a release and
+               second press after the title disappears. */
+            if (stable) {
+                if (pressed_ms == 0) pressed_ms = now_ms;
+                story_locked_hold = 1;
+                action_consumed = 0;
+            } else {
+                pressed_ms = 0;
+                story_locked_hold = 0;
+                action_consumed = 1;
+            }
+            diagnostic_opened_this_press = 0;
+            diagnostic_exit_press = 0;
+            story_press_count = 0;
+            story_window_started_ms = 0;
+            continue;
+        }
+
         if (current != stable && now_ms - raw_changed_ms >= TOUCH_DEBOUNCE_MS) {
             stable = current;
             touch_set_state(1, stable);
+            update_led_scene();
             if (stable) {
                 pressed_ms = now_ms;
                 action_consumed = 0;
+                story_locked_hold = 0;
                 diagnostic_opened_this_press = 0;
                 diagnostic_exit_press = diagnostic_screen_active();
+                if (audio_is_alarm_session()) {
+                    action_consumed = 1;
+                    if (audio_request_stop_from_touch())
+                        app_log("touch", "Alarm dismissed with the touch sensor");
+                }
             } else {
                 uint64_t held_ms = pressed_ms > 0 && now_ms >= pressed_ms ? now_ms - pressed_ms : 0;
                 if (diagnostic_exit_press) {
                     close_diagnostic_screen();
                     action_consumed = 1;
-                } else if (diagnostic_opened_this_press || action_consumed) {
-                    /* The diagnostic gesture has already consumed this press. */
+                    story_press_count = 0;
+                    story_window_started_ms = 0;
+                } else if (diagnostic_opened_this_press || action_consumed || story_locked_hold) {
+                    story_press_count = 0;
+                    story_window_started_ms = 0;
                 } else if (held_ms >= TOUCH_LONG_PRESS_MS) {
-                    app_log("touch", "Long press requested random music");
-                    audio_play_music_file("", 0, 0, 0);
+                    story_press_count = 0;
+                    story_window_started_ms = 0;
+                    int play_result = audio_play_music_file("", 0, 0, 0);
+                    if (play_result == 0)
+                        app_log("touch", "Long press started random music");
+                    else if (play_result == -2)
+                        app_log("touch", "Long-press music is disabled during bedtime");
                 } else if (audio_is_playing()) {
                     app_log("touch", "Short press requested audio stop");
-                    audio_request_stop();
+                    (void)audio_request_stop_from_touch();
+                    story_press_count = 0;
+                    story_window_started_ms = 0;
+                } else {
+                    int story_enabled;
+                    pthread_mutex_lock(&g_state.lock);
+                    story_enabled = g_state.story_mode_enabled;
+                    pthread_mutex_unlock(&g_state.lock);
+                    if (!story_enabled) {
+                        story_press_count = 0;
+                        story_window_started_ms = 0;
+                    } else {
+                        if (story_press_count == 0 ||
+                            now_ms - story_window_started_ms > STORY_PRESS_WINDOW_MS) {
+                            story_press_count = 0;
+                            story_window_started_ms = now_ms;
+                        }
+                        story_press_count++;
+                        if (story_press_count >= STORY_PRESS_COUNT) {
+                            story_press_count = 0;
+                            story_window_started_ms = 0;
+                            int play_result = audio_play_story_file("");
+                            if (play_result == 0)
+                                app_log("touch", "Ten short presses started a random story");
+                            else if (play_result == -1)
+                                app_log("touch", "Story gesture detected, but no playable story is available");
+                        }
+                    }
                 }
                 pressed_ms = 0;
+                action_consumed = 0;
+                story_locked_hold = 0;
+                diagnostic_opened_this_press = 0;
+                diagnostic_exit_press = 0;
             }
         }
 
         if (stable && !action_consumed && !diagnostic_exit_press && pressed_ms > 0 &&
             now_ms - pressed_ms >= TOUCH_DIAGNOSTIC_PRESS_MS) {
+            story_press_count = 0;
+            story_window_started_ms = 0;
             if (open_diagnostic_screen()) {
                 action_consumed = 1;
+                story_locked_hold = 0;
                 diagnostic_opened_this_press = 1;
             }
         }
@@ -4472,6 +4710,7 @@ static const char *oled_font_name_for_id(int id) {
         case 1: return "Seven Thin";
         case 2: return "Pixel";
         case 3: return "Pixel Bold";
+        case SYSTEM_DEFAULT_FONT_ID: return "DejaVu Sans Mono";
         default: return "Seven Segment";
     }
 }
@@ -4490,8 +4729,7 @@ static void oled_font_choice_name(const char *font_file, int font_id, char *out,
     if (g_font.face && strcmp(g_font.loaded_file, font_file) == 0) {
         const char *family = g_font.face->family_name ? g_font.face->family_name : "";
         const char *style = g_font.face->style_name ? g_font.face->style_name : "";
-        if (family[0] && style[0] && strcasecmp(style, "Regular") != 0 &&
-            strcasecmp(style, "Book") != 0)
+        if (family[0] && style[0] && strcasecmp(style, "Regular") != 0 && strcasecmp(style, "Book") != 0)
             snprintf(out, out_len, "%s %s", family, style);
         else if (family[0])
             safe_str(out, out_len, family);
@@ -4507,79 +4745,10 @@ static void oled_font_choice_name(const char *font_file, int font_id, char *out,
     if (!out[0]) safe_str(out, out_len, font_file);
 }
 
-static time_t next_alarm_time(const struct alarm_slot alarms[MAX_ALARMS], time_t now,
-                              int *alarm_id) {
-    struct tm base;
-    localtime_r(&now, &base);
-    time_t best = 0;
-    int best_id = 0;
-
-    for (int day_offset = 0; day_offset <= 7; day_offset++) {
-        struct tm candidate_day = base;
-        candidate_day.tm_mday += day_offset;
-        candidate_day.tm_hour = 12;
-        candidate_day.tm_min = 0;
-        candidate_day.tm_sec = 0;
-        candidate_day.tm_isdst = -1;
-        time_t normalized = mktime(&candidate_day);
-        if (normalized == (time_t)-1) continue;
-        localtime_r(&normalized, &candidate_day);
-
-        for (int i = 0; i < MAX_ALARMS; i++) {
-            const struct alarm_slot *alarm = &alarms[i];
-            if (!alarm->enabled || !(alarm->weekdays & (1 << candidate_day.tm_wday))) continue;
-            struct tm candidate = candidate_day;
-            candidate.tm_hour = alarm->hour;
-            candidate.tm_min = alarm->min;
-            candidate.tm_sec = 0;
-            candidate.tm_isdst = -1;
-            time_t when = mktime(&candidate);
-            if (when <= now) continue;
-            if (!best || when < best) {
-                best = when;
-                best_id = i + 1;
-            }
-        }
-        if (best) break;
-    }
-    if (alarm_id) *alarm_id = best_id;
-    return best;
-}
-
-static void format_next_alarm(time_t value, int clock_24h_mode, char *out, size_t out_len) {
-    if (!out || out_len == 0) return;
-    if (value <= 0) {
-        safe_str(out, out_len, "No alarm scheduled");
-        return;
-    }
-    time_t now = time(NULL);
-    struct tm current;
-    struct tm alarm;
-    localtime_r(&now, &current);
-    localtime_r(&value, &alarm);
-    char time_text[32];
-    strftime(time_text, sizeof(time_text), clock_24h_mode ? "%H:%M" : "%I:%M %p", &alarm);
-    if (!clock_24h_mode && time_text[0] == '0') memmove(time_text, time_text + 1, strlen(time_text));
-
-    struct tm today = current;
-    today.tm_hour = 0;
-    today.tm_min = 0;
-    today.tm_sec = 0;
-    today.tm_isdst = -1;
-    time_t today_start = mktime(&today);
-    long days = today_start == (time_t)-1 ? -1 : (long)((value - today_start) / 86400);
-    if (days == 0) snprintf(out, out_len, "Today at %s", time_text);
-    else if (days == 1) snprintf(out, out_len, "Tomorrow at %s", time_text);
-    else {
-        char weekday[24];
-        strftime(weekday, sizeof(weekday), "%A", &alarm);
-        snprintf(out, out_len, "%s at %s", weekday, time_text);
-    }
-}
-
 static const char *display_mode_name(int mode) {
     switch (mode) {
         case 1: return "clear";
+        case 2: return "message";
         case 3: return "diagnostics";
         default: return "clock";
     }
@@ -4618,6 +4787,58 @@ static int ipc_bad_payload(int client) {
     return ipc_send_json(client, 400, "{\"ok\":false,\"error\":\"invalid IPC payload\"}");
 }
 
+static time_t next_alarm_time(const struct alarm_slot alarms[MAX_ALARMS], time_t now,
+                              int *alarm_id) {
+    time_t best = 0;
+    int best_id = 0;
+    struct tm base;
+    localtime_r(&now, &base);
+    for (int day = 0; day <= 7; day++) {
+        struct tm day_tm = base;
+        day_tm.tm_hour = 12;
+        day_tm.tm_min = 0;
+        day_tm.tm_sec = 0;
+        day_tm.tm_mday += day;
+        day_tm.tm_isdst = -1;
+        time_t normalized = mktime(&day_tm);
+        if (normalized == (time_t)-1) continue;
+        localtime_r(&normalized, &day_tm);
+        for (int i = 0; i < MAX_ALARMS; i++) {
+            if (!alarms[i].enabled || !(alarms[i].weekdays & (1 << day_tm.tm_wday))) continue;
+            struct tm candidate_tm = day_tm;
+            candidate_tm.tm_hour = alarms[i].hour;
+            candidate_tm.tm_min = alarms[i].min;
+            candidate_tm.tm_sec = 0;
+            candidate_tm.tm_isdst = -1;
+            time_t candidate = mktime(&candidate_tm);
+            if (candidate <= now) continue;
+            if (!best || candidate < best) {
+                best = candidate;
+                best_id = i + 1;
+            }
+        }
+    }
+    if (alarm_id) *alarm_id = best_id;
+    return best;
+}
+
+static void format_next_alarm(time_t value, int clock_24h_mode, char *out, size_t out_len) {
+    if (!out || out_len == 0) return;
+    out[0] = '\0';
+    if (value <= 0) {
+        safe_str(out, out_len, "No alarm scheduled");
+        return;
+    }
+    struct tm tmv;
+    localtime_r(&value, &tmv);
+    char day[32];
+    char clock[32];
+    strftime(day, sizeof(day), "%A", &tmv);
+    strftime(clock, sizeof(clock), clock_24h_mode ? "%H:%M" : "%I:%M %p", &tmv);
+    if (!clock_24h_mode && clock[0] == '0') memmove(clock, clock + 1, strlen(clock));
+    snprintf(out, out_len, "%s at %s", day, clock);
+}
+
 static int ipc_status(int client) {
     time_t now = time(NULL);
     struct tm tmv;
@@ -4639,167 +4860,103 @@ static int ipc_status(int client) {
     int font = g_state.oled_font;
     int font_size = g_state.oled_font_size;
     int global_volume = g_state.global_volume;
+    int story_mode_enabled = g_state.story_mode_enabled;
+    int story_volume = g_state.story_volume;
+    int story_playing = g_state.story_playing;
+    int story_intro_active = monotonic_millis() < g_state.story_intro_until_ms;
+    char story_message[STORY_MESSAGE_MAX];
+    mp_safe_str(story_message, sizeof(story_message), g_state.story_message);
+    int show_song_metadata = g_state.show_song_metadata;
+    time_t pending_message_at = g_state.pending_message_at;
     int bedtime_enabled = g_state.bedtime_enabled;
     int bsh = g_state.bedtime_start_hour;
     int bsm = g_state.bedtime_start_min;
     int beh = g_state.bedtime_end_hour;
     int bem = g_state.bedtime_end_min;
     int bedtime_dim = g_state.bedtime_dim_percent;
+    int bedtime_music_enabled = g_state.bedtime_music_enabled;
     long long last_successful_alarm = g_state.last_successful_alarm;
-    int weather_warning_chime_enabled = g_state.weather_warning_chime_enabled;
-    int weather_warning_chime_during_bedtime = g_state.weather_warning_chime_during_bedtime;
     int clock_24h_mode = g_state.clock_24h_mode;
     int oled_color = g_state.oled_color;
     int oled_brightness = g_state.oled_brightness_current;
     int touch_ok = 0;
     int touch_pressed = 0;
     char font_file[128];
-    char inside_font_file[128];
     char clock_name[64];
     char audio_file[MUSIC_FILE_MAX];
     char audio_title[MP_ID3_TEXT_MAX];
     char audio_artist[MP_ID3_TEXT_MAX];
-    int bluetooth_audio_playing = g_state.bluetooth_audio_playing;
-    char bluetooth_audio_title[MP_ID3_TEXT_MAX];
-    char bluetooth_audio_artist[MP_ID3_TEXT_MAX];
-    int bluetooth_pairing_passkey_active = g_state.bluetooth_pairing_passkey_active;
-    char bluetooth_pairing_passkey[MP_IPC_BLUETOOTH_PASSKEY_MAX];
+    char audio_display[SONG_METADATA_TEXT_MAX];
     struct alarm_slot alarms[MAX_ALARMS];
+    struct mp_led_profile led_profiles[MP_LED_SCENE_COUNT];
+    struct mp_led_global_settings led_settings = g_state.led_settings;
+    int led_bedtime_fade_active = g_state.led_bedtime_fade_active;
+    time_t led_preview_until = g_state.led_preview_until;
     mp_safe_str(font_file, sizeof(font_file), g_state.oled_font_file);
-    mp_safe_str(inside_font_file, sizeof(inside_font_file), g_state.inside_font_file);
     mp_safe_str(clock_name, sizeof(clock_name), g_state.clock_name);
     mp_safe_str(audio_file, sizeof(audio_file), g_state.audio_file);
     mp_safe_str(audio_title, sizeof(audio_title), g_state.audio_title);
     mp_safe_str(audio_artist, sizeof(audio_artist), g_state.audio_artist);
-    mp_safe_str(bluetooth_audio_title, sizeof(bluetooth_audio_title), g_state.bluetooth_audio_title);
-    mp_safe_str(bluetooth_audio_artist, sizeof(bluetooth_audio_artist), g_state.bluetooth_audio_artist);
-    mp_safe_str(bluetooth_pairing_passkey, sizeof(bluetooth_pairing_passkey),
-                g_state.bluetooth_pairing_passkey);
+    mp_safe_str(audio_display, sizeof(audio_display), g_state.audio_display);
     memcpy(alarms, g_state.alarms, sizeof(alarms));
+    memcpy(led_profiles, g_state.led_profiles, sizeof(led_profiles));
     pthread_mutex_unlock(&g_state.lock);
     touch_get_state(&touch_ok, &touch_pressed);
+
+    struct mp_led_status led_status;
+    memset(&led_status, 0, sizeof(led_status));
+    led_status.scene = MP_LED_SCENE_DAYTIME;
+    mp_led_snapshot(&led_status);
+    int led_ok = led_status.ready;
 
     int next_alarm_id = 0;
     time_t next_alarm_at = next_alarm_time(alarms, now, &next_alarm_id);
     char next_alarm_text[96];
     format_next_alarm(next_alarm_at, clock_24h_mode, next_alarm_text, sizeof(next_alarm_text));
 
-    struct weather_dashboard_snapshot weather;
-    memset(&weather, 0, sizeof(weather));
-    weather_snapshot(&weather);
-
-    struct room_sensor_snapshot room;
-    memset(&room, 0, sizeof(room));
-    room_sensor_snapshot(&room);
-
     char e_time[128], e_date[192], e_clock_name[160], e_audio_file[512];
-    char e_audio_title[384], e_audio_artist[384], e_weather_location[192];
-    char e_bluetooth_audio_title[384], e_bluetooth_audio_artist[384];
-    char e_bluetooth_pairing_passkey[64];
-    char e_weather_warning[(MP_WEATHER_WARNING_TEXT_MAX * 6) + 1];
-    char e_weather_warnings[MP_WEATHER_WARNING_SLOTS][(MP_WEATHER_WARNING_TEXT_MAX * 6) + 1];
-    char e_font_file[256], e_font_name[256], e_inside_font_file[256];
-    char e_room_device[256], e_room_error[384], e_next_alarm[192];
-    char font_choice_name[256];
-    oled_font_choice_name(font_file, font, font_choice_name, sizeof(font_choice_name));
+    char e_audio_title[384], e_audio_artist[384], e_audio_display[768];
+    char e_story_message[192];
+    char font_choice_name[192];
+    char e_font_file[256], e_font_name[256], e_next_alarm[192];
     mp_json_escape(e_time, sizeof(e_time), timestr);
     mp_json_escape(e_date, sizeof(e_date), datestr);
     mp_json_escape(e_clock_name, sizeof(e_clock_name), clock_name);
     mp_json_escape(e_audio_file, sizeof(e_audio_file), audio_file);
     mp_json_escape(e_audio_title, sizeof(e_audio_title), audio_title);
     mp_json_escape(e_audio_artist, sizeof(e_audio_artist), audio_artist);
-    mp_json_escape(e_bluetooth_audio_title, sizeof(e_bluetooth_audio_title), bluetooth_audio_title);
-    mp_json_escape(e_bluetooth_audio_artist, sizeof(e_bluetooth_audio_artist), bluetooth_audio_artist);
-    mp_json_escape(e_bluetooth_pairing_passkey, sizeof(e_bluetooth_pairing_passkey),
-                   bluetooth_pairing_passkey);
-    mp_json_escape(e_weather_location, sizeof(e_weather_location), weather.location);
-    const char *primary_weather_warning = weather.warning_count > 0
-        ? weather.warning_descriptions[0] : "";
-    mp_json_escape(e_weather_warning, sizeof(e_weather_warning), primary_weather_warning);
-    for (int i = 0; i < MP_WEATHER_WARNING_SLOTS; i++)
-        mp_json_escape(
-            e_weather_warnings[i], sizeof(e_weather_warnings[i]),
-            i < weather.warning_count ? weather.warning_descriptions[i] : ""
-        );
+    mp_json_escape(e_audio_display, sizeof(e_audio_display), audio_display);
+    mp_json_escape(e_story_message, sizeof(e_story_message), story_message);
+    oled_font_choice_name(font_file, font, font_choice_name, sizeof(font_choice_name));
     mp_json_escape(e_font_file, sizeof(e_font_file), font_file);
     mp_json_escape(e_font_name, sizeof(e_font_name), font_choice_name);
-    mp_json_escape(e_inside_font_file, sizeof(e_inside_font_file), inside_font_file);
-    mp_json_escape(e_room_device, sizeof(e_room_device), room.device);
-    mp_json_escape(e_room_error, sizeof(e_room_error), room.error);
     mp_json_escape(e_next_alarm, sizeof(e_next_alarm), next_alarm_text);
 
+    long long message_send_in = pending_message_at > now ? (long long)(pending_message_at - now) : 0LL;
     struct mp_buffer body;
-    if (mp_buffer_init(&body, 4608, MP_IPC_MAX_PAYLOAD) != 0)
+    if (mp_buffer_init(&body, 8192, MP_IPC_MAX_PAYLOAD) != 0)
         return ipc_send_json(client, 500, "{\"ok\":false,\"error\":\"allocation failed\"}");
     mp_buffer_appendf(&body,
         "{\"time\":\"%s\",\"date\":\"%s\",\"clock_name\":\"%s\",\"app_version\":\"%s\","
         "\"uptime_seconds\":%ld,\"audio_file\":\"%s\",\"audio_title\":\"%s\",\"audio_artist\":\"%s\","
-        "\"bluetooth_audio_playing\":%d,\"bluetooth_audio_title\":\"%s\",\"bluetooth_audio_artist\":\"%s\","
-        "\"bluetooth_pairing_passkey_active\":%d,\"bluetooth_pairing_passkey\":\"%s\","
-        "\"global_volume\":%d,"
-        "\"bedtime_enabled\":%d,"
+        "\"audio_display\":\"%s\",\"global_volume\":%d,\"story_mode_enabled\":%d,\"story_volume\":%d,"
+        "\"story_playing\":%d,\"story_intro_active\":%d,\"story_message\":\"%s\",\"show_song_metadata\":%d,"
+        "\"message_pending\":%d,\"message_send_in_seconds\":%lld,\"message_scheduled_for\":%lld,\"bedtime_enabled\":%d,"
         "\"bedtime_start_hour\":%d,\"bedtime_start_min\":%d,\"bedtime_end_hour\":%d,\"bedtime_end_min\":%d,"
-        "\"bedtime_dim_percent\":%d,\"weather_warning_chime_enabled\":%d,\"weather_warning_chime_during_bedtime\":%d,"
-        "\"clock_24h_mode\":%d,\"oled_color\":\"%s\",\"bedtime_active\":%d,\"oled_brightness_percent\":%d,"
+        "\"bedtime_dim_percent\":%d,\"bedtime_music_enabled\":%d,\"clock_24h_mode\":%d,\"oled_color\":\"%s\",\"bedtime_active\":%d,\"oled_brightness_percent\":%d,"
         "\"next_alarm_id\":%d,\"next_alarm_at\":%lld,\"next_alarm_text\":\"%s\",\"last_successful_alarm\":%lld,"
         "\"audio_playing\":%d,\"alarm_active\":%d,\"alarm_volume_percent\":%d,\"display_mode\":\"%s\",\"oled_ok\":%d,"
         "\"touch_ok\":%d,\"touch_pressed\":%d,\"touch_gpio\":%d,"
-        "\"oled_font\":%d,\"oled_font_size\":%d,\"oled_font_file\":\"%s\",\"oled_font_name\":\"%s\","
-        "\"inside_font_file\":\"%s\",\"weather\":{",
+        "\"oled_font\":%d,\"oled_font_size\":%d,\"oled_font_file\":\"%s\",\"oled_font_name\":\"%s\",\"alarms\":[",
         e_time, e_date, e_clock_name, APP_VERSION, uptime_seconds, e_audio_file,
-        e_audio_title, e_audio_artist, bluetooth_audio_playing,
-        e_bluetooth_audio_title, e_bluetooth_audio_artist,
-        bluetooth_pairing_passkey_active, e_bluetooth_pairing_passkey, global_volume,
-        bedtime_enabled,
-        bsh, bsm, beh, bem, bedtime_dim, weather_warning_chime_enabled,
-        weather_warning_chime_during_bedtime, clock_24h_mode, oled_color_name_for_id(oled_color),
+        e_audio_title, e_audio_artist, e_audio_display, global_volume, story_mode_enabled, story_volume,
+        story_playing, story_intro_active, e_story_message, show_song_metadata,
+        message_send_in > 0 ? 1 : 0, message_send_in, (long long)pending_message_at, bedtime_enabled,
+        bsh, bsm, beh, bem, bedtime_dim, bedtime_music_enabled, clock_24h_mode, oled_color_name_for_id(oled_color),
         is_bedtime_now(), oled_brightness, next_alarm_id, (long long)next_alarm_at, e_next_alarm,
         last_successful_alarm, audio, alarm_active, alarm_volume_percent,
         display_mode_name(mode), oled_ok, touch_ok, touch_pressed, GPIO_TOUCH,
-        font, font_size, e_font_file, e_font_name, e_inside_font_file);
-
-    mp_buffer_appendf(&body,
-        "\"location\":\"%s\",\"warning_type\":\"%s\",\"warning_count\":%d,\"warnings\":[",
-        e_weather_location, e_weather_warning, weather.warning_count);
-    for (int i = 0; i < weather.warning_count && !body.failed; i++)
-        mp_buffer_appendf(&body, "%s\"%s\"", i ? "," : "", e_weather_warnings[i]);
-    mp_buffer_appendf(&body,
-        "],\"current_temperature_c\":%d,\"current_temperature_available\":%s,\"current_temperature_is_forecast\":%s,\"humidity_percent\":%d,\"humidity_available\":%s,\"precipitation_probability_percent\":%d,\"uv_index\":%d,"
-        "\"observed_at\":%lld,\"slots\":[",
-        weather.current_temperature_c,
-        weather.current_temperature_available ? "true" : "false",
-        weather.current_temperature_is_forecast ? "true" : "false",
-        weather.humidity_percent, weather.humidity_available ? "true" : "false",
-        weather.precipitation_probability_percent, weather.uv_index,
-        (long long)weather.observed_at);
-
-    for (int i = 0; i < MP_WEATHER_FORECAST_SLOTS && !body.failed; i++) {
-        const struct weather_slot_state *slot = &weather.slots[i];
-        mp_buffer_appendf(&body,
-            "%s{\"kind\":\"%s\",\"label\":\"%s\",\"date_label\":\"%s\","
-            "\"temperature_c\":%d,\"temperature_available\":%s,"
-            "\"low_temperature_c\":%d,\"low_temperature_available\":%s,\"low_hour\":%d,"
-            "\"high_temperature_c\":%d,\"high_temperature_available\":%s,\"high_hour\":%d,"
-            "\"precipitation_probability_percent\":%d,\"icon\":%d}",
-            i ? "," : "", mp_weather_slot_kind_name(slot->kind), slot->label,
-            slot->date_label, slot->temperature_c,
-            slot->temperature_available ? "true" : "false",
-            slot->low_temperature_c,
-            slot->low_temperature_available ? "true" : "false", slot->low_hour,
-            slot->high_temperature_c,
-            slot->high_temperature_available ? "true" : "false", slot->high_hour,
-            slot->precipitation_probability_percent, slot->icon);
-    }
-
-    mp_buffer_appendf(&body,
-        "]},\"room_sensor\":{\"type\":\"AHT10\",\"enabled\":%s,\"status\":\"%s\","
-        "\"device\":\"%s\",\"address\":\"0x%02X\",\"poll_seconds\":%d,\"stale_seconds\":%d,"
-        "\"temperature_c\":%.1f,\"humidity_percent\":%.1f,\"measured_at\":%lld,\"error\":\"%s\"},"
-        "\"alarms\":[",
-        room.enabled ? "true" : "false", room_sensor_status_name(room.status),
-        e_room_device, room.address, room.poll_seconds, room.stale_seconds,
-        room.temperature_c, room.humidity_percent, (long long)room.measured_at,
-        e_room_error);
+        font, font_size, e_font_file, e_font_name);
 
     for (int i = 0; i < MAX_ALARMS && !body.failed; i++) {
         mp_buffer_appendf(&body,
@@ -4808,6 +4965,52 @@ static int ipc_status(int client) {
             alarms[i].weekdays, alarms[i].start_volume, alarms[i].end_volume);
         mp_buffer_append_json_string(&body, alarms[i].music_file);
         mp_buffer_append(&body, "\"}");
+    }
+    mp_buffer_appendf(&body,
+        "],\"led_ok\":%d,\"led_scene\":\"%s\",\"led_colour\":\"#%02X%02X%02X\","
+        "\"led_output\":\"#%02X%02X%02X\",\"led_rgb\":\"#%02X%02X%02X\","
+        "\"led_write_errors\":%u,\"led_pwm_hz\":%d,\"led_pwm_levels\":%d,"
+        "\"led_common_cathode\":1,\"led_gpio_red\":%d,\"led_gpio_green\":%d,\"led_gpio_blue\":%d,"
+        "\"led_preview_active\":%d,\"led_bedtime_fade_active\":%d,"
+        "\"led_gpio\":{\"red\":%d,\"green\":%d,\"blue\":%d},"
+        "\"led_settings\":{\"enabled\":%u,\"max_brightness\":%u,\"red_gain\":%u,"
+        "\"green_gain\":%u,\"blue_gain\":%u,\"idle_off\":%u,\"bedtime_fade_minutes\":%u,"
+        "\"touch_blink_enabled\":%u,\"touch_blink_brightness\":%u,"
+        "\"touch_blink_color\":\"#%02X%02X%02X\"},"
+        "\"led_enabled\":%u,\"led_max_brightness\":%u,\"led_red_gain\":%u,"
+        "\"led_green_gain\":%u,\"led_blue_gain\":%u,\"led_idle_off\":%u,"
+        "\"led_bedtime_fade_minutes\":%u,\"led_touch_blink_enabled\":%u,"
+        "\"led_touch_blink_brightness\":%u,\"led_touch_blink_color\":\"#%02X%02X%02X\","
+        "\"led_profiles\":[",
+        led_ok, mp_led_scene_name(led_status.scene),
+        led_status.colour_red, led_status.colour_green, led_status.colour_blue,
+        led_status.output_red, led_status.output_green, led_status.output_blue,
+        led_status.output_red, led_status.output_green, led_status.output_blue,
+        led_status.write_errors, MP_LED_PWM_HZ, MP_LED_PWM_LEVELS,
+        MP_LED_GPIO_RED, MP_LED_GPIO_GREEN, MP_LED_GPIO_BLUE,
+        led_preview_until > now ? 1 : 0,
+        led_bedtime_fade_active,
+        MP_LED_GPIO_RED, MP_LED_GPIO_GREEN, MP_LED_GPIO_BLUE,
+        led_settings.enabled, led_settings.max_brightness, led_settings.red_gain,
+        led_settings.green_gain, led_settings.blue_gain, led_settings.idle_off,
+        led_settings.bedtime_fade_minutes,
+        led_settings.touch_blink_enabled, led_settings.touch_blink_brightness,
+        led_settings.touch_blink_red, led_settings.touch_blink_green, led_settings.touch_blink_blue,
+        led_settings.enabled, led_settings.max_brightness, led_settings.red_gain,
+        led_settings.green_gain, led_settings.blue_gain, led_settings.idle_off,
+        led_settings.bedtime_fade_minutes,
+        led_settings.touch_blink_enabled, led_settings.touch_blink_brightness,
+        led_settings.touch_blink_red, led_settings.touch_blink_green, led_settings.touch_blink_blue);
+    for (int i = 0; i < MP_LED_SCENE_COUNT && !body.failed; i++) {
+        const struct mp_led_profile *profile = &led_profiles[i];
+        mp_buffer_appendf(&body,
+            "%s{\"scene\":\"%s\",\"scene_id\":%d,\"effect\":\"%s\",\"effect_id\":%u,"
+            "\"brightness\":%u,\"cycle_seconds\":%u,\"color1\":\"#%02X%02X%02X\",\"color2\":\"#%02X%02X%02X\"}",
+            i ? "," : "", mp_led_scene_name((enum mp_led_scene)i), i,
+            mp_led_effect_name((enum mp_led_effect)profile->effect), profile->effect,
+            profile->brightness, profile->cycle_seconds,
+            profile->red1, profile->green1, profile->blue1,
+            profile->red2, profile->green2, profile->blue2);
     }
     mp_buffer_append(&body, "]}");
     return ipc_send_builder(client, 200, &body);
@@ -4883,6 +5086,46 @@ static int ipc_logs_clear(int client) {
     return ipc_send_json(client, 200, "{\"ok\":true}");
 }
 
+static int ipc_message_preview(int client, const struct mp_ipc_display_message *request) {
+    char image_file[IMAGE_FILE_MAX];
+    char text[192];
+    mp_safe_str(image_file, sizeof(image_file), request->image_file);
+    mp_safe_str(text, sizeof(text), request->text);
+    sanitize_message_text(text, sizeof(text));
+
+    if (request->image_bedtime != 0 && request->image_bedtime != 1)
+        return ipc_send_json(client, 400, "{\"ok\":false,\"error\":\"invalid image library\"}");
+    if (image_file[0] && !safe_image_filename(image_file))
+        return ipc_send_json(client, 400, "{\"ok\":false,\"error\":\"invalid image filename\"}");
+
+    char reason[160] = "";
+    if (text[0] && !message_fits_display(text, reason, sizeof(reason))) {
+        struct mp_buffer body;
+        if (mp_buffer_init(&body, 256, 1024) != 0)
+            return ipc_send_json(client, 500, "{\"ok\":false,\"error\":\"allocation failed\"}");
+        mp_buffer_append(&body, "{\"ok\":false,\"error\":\"");
+        mp_buffer_append_json_string(&body, reason[0] ? reason : "Message does not fit on the OLED.");
+        mp_buffer_append(&body, "\"}");
+        return ipc_send_builder(client, 422, &body);
+    }
+
+    uint8_t snapshot[OLED_FB_BYTES];
+    memset(snapshot, 0, sizeof(snapshot));
+    uint8_t *previous_target = g_oled_render_fb;
+    g_oled_render_fb = snapshot;
+    int rc = render_message_screen_file(image_file, request->image_bedtime ? 1 : 0, text, 0);
+    g_oled_render_fb = previous_target;
+    if (rc != 0)
+        return ipc_send_json(client, 500, "{\"ok\":false,\"error\":\"message preview failed\"}");
+
+    int brightness_percent;
+    pthread_mutex_lock(&g_state.lock);
+    brightness_percent = g_state.oled_brightness_current;
+    pthread_mutex_unlock(&g_state.lock);
+    oled_apply_brightness_to_buffer(snapshot, sizeof(snapshot), brightness_percent);
+    return ipc_send_response(client, 200, MP_IPC_CONTENT_BINARY, snapshot, sizeof(snapshot));
+}
+
 static int ipc_display_action(int client, const struct mp_ipc_display_action *request) {
     switch (request->action) {
         case MP_IPC_ACTION_CLOCK:
@@ -4900,22 +5143,179 @@ static int ipc_display_action(int client, const struct mp_ipc_display_action *re
             app_log("action", "Clear screen requested");
             break;
         case MP_IPC_ACTION_STOP_AUDIO:
-            audio_request_stop();
-            app_log("action", "Stop audio requested");
+            if (audio_is_alarm_session())
+                return ipc_send_json(client, 409,
+                    "{\"ok\":false,\"error\":\"Press the touch sensor on the clock to stop the alarm\"}");
+            (void)audio_request_stop();
+            app_log("action", "Stop music requested");
             break;
         case MP_IPC_ACTION_PLAY_MUSIC: {
             int volume;
             pthread_mutex_lock(&g_state.lock);
             volume = g_state.global_volume;
             pthread_mutex_unlock(&g_state.lock);
-            audio_play_music_file(request->file, volume, volume, 0);
+            int result = audio_play_music_file(request->file, volume, volume, 0);
+            if (result == -2)
+                return ipc_send_json(client, 409,
+                    "{\"ok\":false,\"error\":\"Music is disabled during bedtime hours\"}");
+            if (result != 0)
+                return ipc_send_json(client, 503,
+                    "{\"ok\":false,\"error\":\"No playable music is available\"}");
             app_log("action", "Play music requested: %s", request->file);
+            break;
+        }
+        case MP_IPC_ACTION_PLAY_STORY: {
+            int result = audio_play_story_file(request->file);
+            if (result == -2)
+                return ipc_send_json(client, 409,
+                    "{\"ok\":false,\"error\":\"Story mode is disabled\"}");
+            if (result != 0)
+                return ipc_send_json(client, 503,
+                    "{\"ok\":false,\"error\":\"No playable story is available\"}");
+            app_log("action", "Play story requested: %s", request->file);
             break;
         }
         default:
             return ipc_send_json(client, 400, "{\"ok\":false,\"error\":\"unknown display action\"}");
     }
     return ipc_send_json(client, 200, "{\"ok\":true}");
+}
+
+static int valid_message_delay(unsigned int seconds) {
+    return seconds == 0 || seconds == 10 || seconds == 30 || seconds == MESSAGE_DELAY_MAX_SECONDS;
+}
+
+static void activate_pending_message_if_due(void) {
+    time_t now = time(NULL);
+    int activated = 0;
+    int notification_sound = 0;
+    pthread_mutex_lock(&g_state.lock);
+    if (g_state.pending_message_at > 0 && now >= g_state.pending_message_at) {
+        g_state.display_mode = 2;
+        safe_str(g_state.message_image_file, sizeof(g_state.message_image_file),
+                 g_state.pending_message_image_file);
+        g_state.message_image_bedtime = g_state.pending_message_image_bedtime;
+        safe_str(g_state.message_text, sizeof(g_state.message_text),
+                 g_state.pending_message_text);
+        g_state.message_until = now + MESSAGE_DEFAULT_DURATION_SECONDS;
+        notification_sound = g_state.pending_message_notification_sound;
+        g_state.pending_message_at = 0;
+        g_state.pending_message_image_file[0] = '\0';
+        g_state.pending_message_image_bedtime = 0;
+        g_state.pending_message_notification_sound = 0;
+        g_state.pending_message_text[0] = '\0';
+        g_state.display_dirty = 1;
+        activated = 1;
+    }
+    pthread_mutex_unlock(&g_state.lock);
+    if (activated) {
+        save_config();
+        if (notification_sound) {
+            int chime_result = audio_play_message_chime();
+            if (chime_result == -4)
+                app_log("message", "Message chime skipped because audio is already playing");
+            else if (chime_result != 0)
+                app_log("message", "Message chime could not be played");
+        }
+    }
+}
+
+static int ipc_display_message(int client, const struct mp_ipc_display_message *request) {
+    char image_file[IMAGE_FILE_MAX] = "";
+    char message[192];
+    unsigned int delay_seconds = request->delay_seconds;
+    int image_bedtime = request->image_bedtime ? 1 : 0;
+    int notification_sound = request->notification_sound ? 1 : 0;
+    uint64_t requested_at = request->scheduled_at;
+    if (!valid_message_delay(delay_seconds))
+        return ipc_send_json(client, 400,
+            "{\"ok\":false,\"error\":\"delay_seconds must be 0, 10, 30, or 60\"}");
+    if (requested_at && delay_seconds)
+        return ipc_send_json(client, 400,
+            "{\"ok\":false,\"error\":\"use either delay or scheduled time\"}");
+    if (request->image_file[0]) {
+        if (!safe_image_filename(request->image_file))
+            return ipc_send_json(client, 400,
+                "{\"ok\":false,\"error\":\"invalid image filename\"}");
+        char image_path[512];
+        if (make_image_path_by_file(request->image_file, image_bedtime,
+                                    image_path, sizeof(image_path)) != 0 ||
+            access(image_path, R_OK) != 0)
+            return ipc_send_json(client, 404,
+                "{\"ok\":false,\"error\":\"image not found\"}");
+        mp_safe_str(image_file, sizeof(image_file), request->image_file);
+    } else if (random_image_file(image_bedtime, image_file, sizeof(image_file)) != 0) {
+        image_file[0] = '\0';
+    }
+    mp_safe_str(message, sizeof(message), request->text);
+    sanitize_message_text(message, sizeof(message));
+    if (!message[0] && !image_file[0])
+        return ipc_send_json(client, 400,
+            "{\"ok\":false,\"error\":\"choose an image or enter a message\"}");
+    char reason[160] = "";
+    if (message[0] && !message_fits_display(message, reason, sizeof(reason))) {
+        struct mp_buffer body;
+        if (mp_buffer_init(&body, 256, 1024) != 0)
+            return ipc_send_json(client, 500, "{\"ok\":false,\"error\":\"allocation failed\"}");
+        mp_buffer_append(&body, "{\"ok\":false,\"error\":\"");
+        mp_buffer_append_json_string(&body, reason[0] ? reason : "Message is too long for the OLED");
+        mp_buffer_append(&body, "\"}");
+        app_log("message", "Rejected message: %s", reason);
+        return ipc_send_builder(client, 400, &body);
+    }
+
+    time_t now = time(NULL);
+    time_t scheduled_at = requested_at ? (time_t)requested_at :
+                          (delay_seconds ? now + (time_t)delay_seconds : 0);
+    if (requested_at && ((uint64_t)scheduled_at != requested_at || scheduled_at <= now ||
+        scheduled_at > now + (time_t)(30 * 24 * 60 * 60)))
+        return ipc_send_json(client, 400,
+            "{\"ok\":false,\"error\":\"specific time must be within the next 30 days\"}");
+    pthread_mutex_lock(&g_state.lock);
+    if (scheduled_at == 0) {
+        g_state.display_mode = 2;
+        mp_safe_str(g_state.message_image_file, sizeof(g_state.message_image_file), image_file);
+        g_state.message_image_bedtime = image_bedtime;
+        g_state.message_until = now + MESSAGE_DEFAULT_DURATION_SECONDS;
+        mp_safe_str(g_state.message_text, sizeof(g_state.message_text), message);
+        g_state.pending_message_at = 0;
+        g_state.pending_message_image_file[0] = '\0';
+        g_state.pending_message_image_bedtime = 0;
+        g_state.pending_message_notification_sound = 0;
+        g_state.pending_message_text[0] = '\0';
+        g_state.display_dirty = 1;
+    } else {
+        mp_safe_str(g_state.pending_message_image_file, sizeof(g_state.pending_message_image_file), image_file);
+        g_state.pending_message_image_bedtime = image_bedtime;
+        g_state.pending_message_notification_sound = notification_sound;
+        mp_safe_str(g_state.pending_message_text, sizeof(g_state.pending_message_text), message);
+        g_state.pending_message_at = scheduled_at;
+    }
+    pthread_mutex_unlock(&g_state.lock);
+    save_config();
+
+    if (scheduled_at == 0) {
+        if (notification_sound) {
+            int chime_result = audio_play_message_chime();
+            if (chime_result == -4)
+                app_log("message", "Message chime skipped because audio is already playing");
+            else if (chime_result != 0)
+                app_log("message", "Message chime could not be played");
+        }
+        app_log("message", "Sent message with %s image %s: %.120s",
+                image_bedtime ? "bedtime" : "day",
+                image_file[0] ? image_file : "none", message);
+        return ipc_send_json(client, 200, "{\"ok\":true,\"mode\":\"message\",\"delay_seconds\":0}");
+    }
+
+    app_log("message", "Scheduled message for %lld with %s image %s: %.120s",
+            (long long)scheduled_at, image_bedtime ? "bedtime" : "day",
+            image_file[0] ? image_file : "none", message);
+    char response[224];
+    snprintf(response, sizeof(response),
+             "{\"ok\":true,\"mode\":\"scheduled-message\",\"delay_seconds\":%u,\"scheduled_for\":%lld}",
+             delay_seconds, (long long)scheduled_at);
+    return ipc_send_json(client, 200, response);
 }
 
 static int ipc_config_alarm(int client, const struct mp_ipc_alarm_config *request) {
@@ -4938,8 +5338,9 @@ static int ipc_config_alarm(int client, const struct mp_ipc_alarm_config *reques
     pthread_mutex_lock(&g_state.lock);
     const struct alarm_slot *previous = &g_state.alarms[id - 1];
     if (previous->hour == alarm.hour && previous->min == alarm.min &&
-        previous->weekdays == alarm.weekdays)
+        previous->weekdays == alarm.weekdays) {
         alarm.last_fired_date = previous->last_fired_date;
+    }
     g_state.alarms[id - 1] = alarm;
     /* The alarm footer is derived from this schedule. Force an immediate
        clock redraw instead of leaving stale ALARM text until the next minute. */
@@ -4953,10 +5354,42 @@ static int ipc_config_alarm(int client, const struct mp_ipc_alarm_config *reques
 static int ipc_config_audio(int client, const struct mp_ipc_audio_config *request) {
     int changed = 0;
     int volume = -1;
+    int show_metadata = -1;
+    int story_enabled = -1;
+    int story_volume = -1;
+    char story_message[STORY_MESSAGE_MAX] = "";
+    int story_message_changed = 0;
     pthread_mutex_lock(&g_state.lock);
     if (request->present_mask & MP_IPC_AUDIO_GLOBAL_VOLUME) {
         volume = clamp_int(request->global_volume, 0, 100);
         g_state.global_volume = volume;
+        changed = 1;
+    }
+    if (request->present_mask & MP_IPC_AUDIO_SHOW_METADATA) {
+        show_metadata = request->show_song_metadata ? 1 : 0;
+        g_state.show_song_metadata = show_metadata;
+        g_state.display_dirty = 1;
+        changed = 1;
+    }
+    if (request->present_mask & MP_IPC_AUDIO_STORY_ENABLED) {
+        story_enabled = request->story_enabled ? 1 : 0;
+        g_state.story_mode_enabled = story_enabled;
+        g_state.display_mode = 0;
+        g_state.display_dirty = 1;
+        changed = 1;
+    }
+    if (request->present_mask & MP_IPC_AUDIO_STORY_VOLUME) {
+        story_volume = clamp_int(request->story_volume, 0, 100);
+        g_state.story_volume = story_volume;
+        changed = 1;
+    }
+    if (request->present_mask & MP_IPC_AUDIO_STORY_MESSAGE) {
+        safe_str(story_message, sizeof(story_message), request->story_message);
+        sanitize_message_text(story_message, sizeof(story_message));
+        if (!story_message[0]) safe_str(story_message, sizeof(story_message), "STORY MODE!");
+        safe_str(g_state.story_message, sizeof(g_state.story_message), story_message);
+        g_state.display_dirty = 1;
+        story_message_changed = 1;
         changed = 1;
     }
     pthread_mutex_unlock(&g_state.lock);
@@ -4964,6 +5397,10 @@ static int ipc_config_audio(int client, const struct mp_ipc_audio_config *reques
         return ipc_send_json(client, 400, "{\"ok\":false,\"error\":\"no audio settings supplied\"}");
     save_config();
     if (volume >= 0) app_log("music", "Saved global volume %d%%", volume);
+    if (show_metadata >= 0) app_log("music", "Song metadata display %s", show_metadata ? "enabled" : "disabled");
+    if (story_enabled >= 0) app_log("story", "Story mode %s", story_enabled ? "enabled" : "disabled");
+    if (story_volume >= 0) app_log("story", "Saved story volume %d%%", story_volume);
+    if (story_message_changed) app_log("story", "Saved story screen message: %s", story_message);
     return ipc_send_json(client, 200, "{\"ok\":true}");
 }
 
@@ -5019,8 +5456,7 @@ static int ipc_config_display(int client, const struct mp_ipc_display_config *re
     int font_size = g_state.oled_font_size;
     int bedtime_enabled = g_state.bedtime_enabled;
     int bedtime_dim = g_state.bedtime_dim_percent;
-    int warning_chime_enabled = g_state.weather_warning_chime_enabled;
-    int warning_chime_during_bedtime = g_state.weather_warning_chime_during_bedtime;
+    int bedtime_music_enabled = g_state.bedtime_music_enabled;
     int clock_mode = g_state.clock_24h_mode;
     int oled_color = g_state.oled_color;
     int bsh = g_state.bedtime_start_hour;
@@ -5028,19 +5464,14 @@ static int ipc_config_display(int client, const struct mp_ipc_display_config *re
     int beh = g_state.bedtime_end_hour;
     int bem = g_state.bedtime_end_min;
     char font_file[128];
-    char inside_font_file[128];
     mp_safe_str(font_file, sizeof(font_file), g_state.oled_font_file);
-    mp_safe_str(inside_font_file, sizeof(inside_font_file), g_state.inside_font_file);
     pthread_mutex_unlock(&g_state.lock);
 
-    if (request->present_mask & MP_IPC_DISPLAY_FONT) font = clamp_int(request->oled_font, 0, MAX_BUILTIN_FONT_ID);
+    if (request->present_mask & MP_IPC_DISPLAY_FONT) font = clamp_int(request->oled_font, 0, SYSTEM_DEFAULT_FONT_ID);
     if (request->present_mask & MP_IPC_DISPLAY_FONT_SIZE) font_size = clamp_int(request->oled_font_size, 18, 54);
     if (request->present_mask & MP_IPC_DISPLAY_BEDTIME_ENABLED) bedtime_enabled = request->bedtime_enabled ? 1 : 0;
     if (request->present_mask & MP_IPC_DISPLAY_BEDTIME_DIM) bedtime_dim = clamp_int(request->bedtime_dim_percent, 0, 100);
-    if (request->present_mask & MP_IPC_DISPLAY_WARNING_CHIME_ENABLED)
-        warning_chime_enabled = request->weather_warning_chime_enabled ? 1 : 0;
-    if (request->present_mask & MP_IPC_DISPLAY_WARNING_CHIME_BEDTIME)
-        warning_chime_during_bedtime = request->weather_warning_chime_during_bedtime ? 1 : 0;
+    if (request->present_mask & MP_IPC_DISPLAY_BEDTIME_MUSIC) bedtime_music_enabled = request->bedtime_music_enabled ? 1 : 0;
     if (request->present_mask & MP_IPC_DISPLAY_CLOCK_MODE) clock_mode = request->clock_24h_mode ? 1 : 0;
     if (request->present_mask & MP_IPC_DISPLAY_OLED_COLOR)
         oled_color = clamp_int(request->oled_color, MP_OLED_COLOR_YELLOW, MP_OLED_COLOR_WHITE);
@@ -5065,214 +5496,70 @@ static int ipc_config_display(int client, const struct mp_ipc_display_config *re
             }
         }
     }
-    if (request->present_mask & MP_IPC_DISPLAY_INSIDE_FONT_FILE) {
-        inside_font_file[0] = '\0';
-        if (request->inside_font_file[0]) {
-            int valid_choice = mp_system_font_is_key(request->inside_font_file) ||
-                (safe_asset_filename(request->inside_font_file) && has_font_ext(request->inside_font_file));
-            if (valid_choice) {
-                char path[MP_SYSTEM_FONT_PATH_MAX];
-                make_font_path(request->inside_font_file, path, sizeof(path));
-                if (path[0] && access(path, R_OK) == 0)
-                    mp_safe_str(inside_font_file, sizeof(inside_font_file), request->inside_font_file);
-            }
-        }
-    }
 
     pthread_mutex_lock(&g_state.lock);
-    int changed = g_state.oled_font_size != font_size ||
-        strcmp(g_state.oled_font_file, font_file) != 0 ||
-        strcmp(g_state.inside_font_file, inside_font_file) != 0;
+    int changed = g_state.oled_font_size != font_size || strcmp(g_state.oled_font_file, font_file) != 0;
     g_state.oled_font = font;
     g_state.oled_font_size = font_size;
     g_state.clock_24h_mode = clock_mode;
     g_state.oled_color = oled_color;
     g_state.bedtime_enabled = bedtime_enabled;
     g_state.bedtime_dim_percent = bedtime_dim;
-    g_state.weather_warning_chime_enabled = warning_chime_enabled;
-    g_state.weather_warning_chime_during_bedtime = warning_chime_during_bedtime;
+    g_state.bedtime_music_enabled = bedtime_music_enabled;
     g_state.bedtime_start_hour = bsh;
     g_state.bedtime_start_min = bsm;
     g_state.bedtime_end_hour = beh;
     g_state.bedtime_end_min = bem;
     mp_safe_str(g_state.oled_font_file, sizeof(g_state.oled_font_file), font_file);
-    mp_safe_str(g_state.inside_font_file, sizeof(g_state.inside_font_file), inside_font_file);
     g_state.display_dirty = 1;
     pthread_mutex_unlock(&g_state.lock);
-
     if (changed) font_cache_reset();
     save_config();
     app_log("display", "Saved display settings");
     return ipc_send_json(client, 200, "{\"ok\":true}");
 }
 
-
-static void sanitize_weather_label(char *label, size_t label_len, const char *fallback) {
-    if (!label || label_len == 0) return;
-    char out[8];
-    size_t j = 0;
-    for (const unsigned char *p = (const unsigned char *)label; *p && j + 1 < sizeof(out); p++) {
-        if (isalnum(*p)) out[j++] = (char)toupper(*p);
-    }
-    out[j] = '\0';
-    if (!out[0]) safe_str(out, sizeof(out), fallback ? fallback : "INSIDE");
-    safe_str(label, label_len, out);
-}
-
-static void sanitize_weather_date_label(char *label, size_t label_len) {
-    if (!label || label_len == 0) return;
-    char out[16];
-    size_t j = 0;
-    int previous_space = 1;
-    for (const unsigned char *p = (const unsigned char *)label; *p && j + 1 < sizeof(out); p++) {
-        if (isalnum(*p)) {
-            out[j++] = (char)toupper(*p);
-            previous_space = 0;
-        } else if (isspace(*p) && !previous_space) {
-            out[j++] = ' ';
-            previous_space = 1;
-        }
-    }
-    while (j > 0 && out[j - 1] == ' ') j--;
-    out[j] = '\0';
-    safe_str(label, label_len, out);
-}
-
-static int ipc_weather_update(int client, const struct mp_ipc_weather_update *request) {
-    if (!request) return ipc_bad_payload(client);
-
-    struct weather_slot_state slots[MP_WEATHER_FORECAST_SLOTS];
-    for (int i = 0; i < MP_WEATHER_FORECAST_SLOTS; i++) {
-        memset(&slots[i], 0, sizeof(slots[i]));
-        int kind = request->slots[i].kind;
-        if (kind < MP_WEATHER_SLOT_ROOM || kind > MP_WEATHER_SLOT_TODAY)
-            kind = i == 0 ? MP_WEATHER_SLOT_ROOM : MP_WEATHER_SLOT_FORECAST;
-        slots[i].kind = kind;
-        slots[i].temperature_c = clamp_int(request->slots[i].temperature_c, -99, 99);
-        slots[i].temperature_available = request->slots[i].temperature_available != 0;
-        slots[i].low_temperature_c =
-            clamp_int(request->slots[i].low_temperature_c, -99, 99);
-        slots[i].low_temperature_available =
-            request->slots[i].low_temperature_available != 0;
-        slots[i].low_hour = clamp_int(request->slots[i].low_hour, 0, 23);
-        slots[i].high_temperature_c =
-            clamp_int(request->slots[i].high_temperature_c, -99, 99);
-        slots[i].high_temperature_available =
-            request->slots[i].high_temperature_available != 0;
-        slots[i].high_hour = clamp_int(request->slots[i].high_hour, 0, 23);
-        slots[i].precipitation_probability_percent =
-            clamp_int(request->slots[i].precipitation_probability_percent, 0, 100);
-        slots[i].icon = clamp_int(request->slots[i].icon, MP_WEATHER_ICON_UNKNOWN, MP_WEATHER_ICON_FOG);
-        safe_str(slots[i].label, sizeof(slots[i].label), request->slots[i].label);
-        sanitize_weather_label(slots[i].label, sizeof(slots[i].label),
-                               mp_weather_slot_default_label(kind));
-        safe_str(slots[i].date_label, sizeof(slots[i].date_label), request->slots[i].date_label);
-        sanitize_weather_date_label(slots[i].date_label, sizeof(slots[i].date_label));
-    }
-
-    char incoming_warnings[MP_WEATHER_WARNING_SLOTS][MP_WEATHER_WARNING_TEXT_MAX];
-    memset(incoming_warnings, 0, sizeof(incoming_warnings));
-    int incoming_warning_count = clamp_int(request->warning_count, 0, MP_WEATHER_WARNING_SLOTS);
-    int compacted_warning_count = 0;
-    for (int i = 0; i < incoming_warning_count; i++) {
-        if (!request->warning_descriptions[i][0]) continue;
-        safe_str(
-            incoming_warnings[compacted_warning_count],
-            sizeof(incoming_warnings[compacted_warning_count]),
-            request->warning_descriptions[i]
-        );
-        compacted_warning_count++;
-    }
-    incoming_warning_count = compacted_warning_count;
-
-    int new_warning_added = 0;
-    pthread_mutex_lock(&g_weather.lock);
-    safe_str(g_weather.location, sizeof(g_weather.location), request->location);
-
-    for (int i = 0; i < incoming_warning_count && !new_warning_added; i++) {
-        int already_present = 0;
-        for (int j = 0; j < g_weather.warning_count; j++) {
-            if (strcmp(g_weather.warning_descriptions[j], incoming_warnings[i]) == 0) {
-                already_present = 1;
-                break;
-            }
-        }
-        if (!already_present) new_warning_added = 1;
-    }
-
-    int warning_set_changed = g_weather.warning_count != incoming_warning_count;
-    if (!warning_set_changed) {
-        for (int i = 0; i < incoming_warning_count; i++) {
-            if (strcmp(g_weather.warning_descriptions[i], incoming_warnings[i]) != 0) {
-                warning_set_changed = 1;
-                break;
-            }
-        }
-    }
-    if (warning_set_changed) {
-        g_weather.warning_count = incoming_warning_count;
-        memset(g_weather.warning_descriptions, 0, sizeof(g_weather.warning_descriptions));
-        memcpy(g_weather.warning_descriptions, incoming_warnings, sizeof(incoming_warnings));
-    }
-    g_weather.current_temperature_c = clamp_int(request->current_temperature_c, -99, 99);
-    g_weather.current_temperature_available = request->current_temperature_available != 0;
-    g_weather.current_temperature_is_forecast = request->current_temperature_is_forecast != 0;
-    g_weather.humidity_percent = clamp_int(request->humidity_percent, 0, 100);
-    g_weather.humidity_available = request->humidity_available != 0;
-    g_weather.precipitation_probability_percent =
-        clamp_int(request->precipitation_probability_percent, 0, 100);
-    g_weather.uv_index = clamp_int(request->uv_index, 0, 99);
-    g_weather.observed_at = request->observed_at > 0 ? (time_t)request->observed_at : time(NULL);
-    memcpy(g_weather.slots, slots, sizeof(slots));
-    pthread_mutex_unlock(&g_weather.lock);
-
-    int warning_chime_enabled;
-    int warning_chime_during_bedtime;
-    pthread_mutex_lock(&g_state.lock);
-    warning_chime_enabled = g_state.weather_warning_chime_enabled;
-    warning_chime_during_bedtime = g_state.weather_warning_chime_during_bedtime;
-    g_state.display_dirty = 1;
-    pthread_mutex_unlock(&g_state.lock);
-
-    if (new_warning_added && warning_chime_enabled) {
-        if (!warning_chime_during_bedtime && is_bedtime_now()) {
-            app_log("weather", "Weather warning chime suppressed during bedtime: %s",
-                    incoming_warnings[0]);
-        } else {
-            int chime_result = audio_play_weather_warning_chime();
-            if (chime_result == -4)
-                app_log("weather", "Weather warning chime skipped because audio is already playing");
-            else if (chime_result != 0)
-                app_log("weather", "Weather warning chime could not be played");
-            else
-                app_log("weather", "Weather warning chime played: %s", incoming_warnings[0]);
-        }
-    }
-
-    app_log("weather", "Updated weather dashboard: %s%dC%s, %s humidity",
-            request->current_temperature_available ? "" : "unavailable ",
-            request->current_temperature_c,
-            request->current_temperature_is_forecast ? " hourly forecast" : "",
-            request->humidity_available ? "reported" : "unavailable");
-    return ipc_send_json(client, 200, "{\"ok\":true}");
-}
-
 static int ipc_asset_event(int client, const struct mp_ipc_asset_event *event) {
     if (event->action == MP_IPC_ASSET_UPLOADED) {
-        if (event->kind == MP_IPC_ASSET_FONT) {
+        if (event->kind == MP_IPC_ASSET_IMAGE) {
+            invalidate_image_assets(0);
             pthread_mutex_lock(&g_state.lock);
-            g_state.oled_font = 0;
+            g_state.display_dirty = 1;
+            pthread_mutex_unlock(&g_state.lock);
+        } else if (event->kind == MP_IPC_ASSET_BEDTIME_IMAGE) {
+            invalidate_image_assets(1);
+            pthread_mutex_lock(&g_state.lock);
+            g_state.display_dirty = 1;
+            pthread_mutex_unlock(&g_state.lock);
+        } else if (event->kind == MP_IPC_ASSET_FONT) {
+            pthread_mutex_lock(&g_state.lock);
+            g_state.oled_font = SYSTEM_DEFAULT_FONT_ID;
             mp_safe_str(g_state.oled_font_file, sizeof(g_state.oled_font_file), event->file);
             g_state.display_dirty = 1;
             pthread_mutex_unlock(&g_state.lock);
             font_cache_reset();
             save_config();
-        } else if (event->kind != MP_IPC_ASSET_MUSIC) {
-            return ipc_send_json(client, 400, "{\\\"ok\\\":false,\\\"error\\\":\\\"invalid asset kind\\\"}");
         }
         app_log("assets", "Uploaded %u asset(s), first %s", event->count, event->file);
     } else if (event->action == MP_IPC_ASSET_DELETED) {
-        if (event->kind == MP_IPC_ASSET_MUSIC) {
+        if (event->kind == MP_IPC_ASSET_IMAGE || event->kind == MP_IPC_ASSET_BEDTIME_IMAGE) {
+            int bedtime = event->kind == MP_IPC_ASSET_BEDTIME_IMAGE;
+            invalidate_image_assets(bedtime);
+            pthread_mutex_lock(&g_state.lock);
+            int config_changed = 0;
+            if (g_state.message_image_bedtime == bedtime &&
+                strcmp(g_state.message_image_file, event->file) == 0) {
+                g_state.message_image_file[0] = '\0';
+            }
+            if (g_state.pending_message_image_bedtime == bedtime &&
+                strcmp(g_state.pending_message_image_file, event->file) == 0) {
+                g_state.pending_message_image_file[0] = '\0';
+                config_changed = 1;
+            }
+            g_state.display_dirty = 1;
+            pthread_mutex_unlock(&g_state.lock);
+            if (config_changed) save_config();
+        } else if (event->kind == MP_IPC_ASSET_MUSIC || event->kind == MP_IPC_ASSET_STORY) {
             int stop_audio = 0;
             int config_changed = 0;
             pthread_mutex_lock(&g_state.lock);
@@ -5284,51 +5571,69 @@ static int ipc_asset_event(int client, const struct mp_ipc_asset_event *event) {
                 g_state.audio_playing = 0;
                 g_state.audio_file[0] = '\0';
             }
-            for (int i = 0; i < MAX_ALARMS; i++) {
-                if (strcmp(g_state.alarms[i].music_file, event->file) == 0) {
-                    g_state.alarms[i].music_file[0] = '\0';
-                    config_changed = 1;
+            if (event->kind == MP_IPC_ASSET_MUSIC) {
+                for (int i = 0; i < MAX_ALARMS; i++) {
+                    if (strcmp(g_state.alarms[i].music_file, event->file) == 0) {
+                        g_state.alarms[i].music_file[0] = '\0';
+                        config_changed = 1;
+                    }
                 }
             }
             g_state.display_dirty = 1;
             pthread_mutex_unlock(&g_state.lock);
             if (config_changed) save_config();
         } else if (event->kind == MP_IPC_ASSET_FONT) {
-            int clock_font_deleted = 0;
             pthread_mutex_lock(&g_state.lock);
             if (strcmp(g_state.oled_font_file, event->file) == 0) {
                 g_state.oled_font_file[0] = '\0';
-                g_state.oled_font = 0;
-                clock_font_deleted = 1;
+                g_state.oled_font = SYSTEM_DEFAULT_FONT_ID;
             }
-            if (strcmp(g_state.inside_font_file, event->file) == 0)
-                g_state.inside_font_file[0] = '\0';
             g_state.display_dirty = 1;
             pthread_mutex_unlock(&g_state.lock);
-            if (clock_font_deleted)
-                (void)select_dejavu_default_font(1);
+            (void)apply_default_font_selection();
             font_cache_reset();
             save_config();
-        } else {
-            return ipc_send_json(client, 400, "{\\\"ok\\\":false,\\\"error\\\":\\\"invalid asset kind\\\"}");
         }
         app_log("assets", "Deleted asset %s", event->file);
     } else if (event->action == MP_IPC_ASSET_DELETED_ALL) {
-        if (event->kind != MP_IPC_ASSET_MUSIC)
-            return ipc_send_json(client, 400, "{\\\"ok\\\":false,\\\"error\\\":\\\"invalid asset kind\\\"}");
-        audio_stop();
-        pthread_mutex_lock(&g_state.lock);
-        g_state.audio_playing = 0;
-        g_state.audio_file[0] = '\0';
-        for (int i = 0; i < MAX_ALARMS; i++) g_state.alarms[i].music_file[0] = '\0';
-        g_state.display_dirty = 1;
-        pthread_mutex_unlock(&g_state.lock);
-        save_config();
-        app_log("assets", "Deleted all music assets (%u files)", event->count);
+        if (event->kind == MP_IPC_ASSET_IMAGE || event->kind == MP_IPC_ASSET_BEDTIME_IMAGE) {
+            int bedtime = event->kind == MP_IPC_ASSET_BEDTIME_IMAGE;
+            invalidate_image_assets(bedtime);
+            pthread_mutex_lock(&g_state.lock);
+            if (g_state.message_image_bedtime == bedtime)
+                g_state.message_image_file[0] = '\0';
+            if (g_state.pending_message_image_bedtime == bedtime)
+                g_state.pending_message_image_file[0] = '\0';
+            g_state.display_dirty = 1;
+            pthread_mutex_unlock(&g_state.lock);
+            save_config();
+        } else if (event->kind == MP_IPC_ASSET_MUSIC || event->kind == MP_IPC_ASSET_STORY) {
+            audio_stop();
+            pthread_mutex_lock(&g_state.lock);
+            g_state.audio_playing = 0;
+            g_state.audio_file[0] = '\0';
+            if (event->kind == MP_IPC_ASSET_MUSIC)
+                for (int i = 0; i < MAX_ALARMS; i++) g_state.alarms[i].music_file[0] = '\0';
+            g_state.display_dirty = 1;
+            pthread_mutex_unlock(&g_state.lock);
+            if (event->kind == MP_IPC_ASSET_MUSIC) save_config();
+        } else if (event->kind == MP_IPC_ASSET_FONT) {
+            pthread_mutex_lock(&g_state.lock);
+            if (safe_asset_filename(g_state.oled_font_file) && has_font_ext(g_state.oled_font_file)) {
+                g_state.oled_font_file[0] = '\0';
+                g_state.oled_font = SYSTEM_DEFAULT_FONT_ID;
+            }
+            g_state.display_dirty = 1;
+            pthread_mutex_unlock(&g_state.lock);
+            (void)apply_default_font_selection();
+            font_cache_reset();
+            save_config();
+        }
+        app_log("assets", "Deleted all assets of kind %u (%u files)", event->kind, event->count);
     } else {
-        return ipc_send_json(client, 400, "{\\\"ok\\\":false,\\\"error\\\":\\\"invalid asset event\\\"}");
+        return ipc_send_json(client, 400, "{\"ok\":false,\"error\":\"invalid asset event\"}");
     }
-    return ipc_send_json(client, 200, "{\\\"ok\\\":true}");
+    return ipc_send_json(client, 200, "{\"ok\":true}");
 }
 
 static int ipc_asset_state(int client) {
@@ -5336,6 +5641,9 @@ static int ipc_asset_state(int client) {
     memset(&state, 0, sizeof(state));
     pthread_mutex_lock(&g_state.lock);
     state.global_volume = g_state.global_volume;
+    state.story_volume = g_state.story_volume;
+    state.story_enabled = g_state.story_mode_enabled;
+    safe_str(state.story_message, sizeof(state.story_message), g_state.story_message);
     state.builtin_font = g_state.oled_font;
     state.font_size = g_state.oled_font_size;
     mp_safe_str(state.current_music, sizeof(state.current_music), g_state.audio_file);
@@ -5344,28 +5652,55 @@ static int ipc_asset_state(int client) {
     return ipc_send_response(client, 200, MP_IPC_CONTENT_BINARY, &state, sizeof(state));
 }
 
-static int config_read_full(int fd, void *buffer, size_t length) {
-    unsigned char *cursor = buffer;
-    while (length > 0) {
-        ssize_t got = read(fd, cursor, length);
-        if (got < 0 && errno == EINTR) continue;
-        if (got <= 0) return -1;
-        cursor += (size_t)got;
-        length -= (size_t)got;
-    }
-    return 0;
+static int ipc_config_led(int client, const struct mp_ipc_led_config *request) {
+    if (request->scene >= MP_LED_SCENE_COUNT)
+        return ipc_send_json(client, 400, "{\"ok\":false,\"error\":\"invalid LED scene\"}");
+
+    struct mp_led_profile profile = request->profile;
+    sanitize_led_profile(&profile);
+    pthread_mutex_lock(&g_state.lock);
+    g_state.led_profiles[request->scene] = profile;
+    pthread_mutex_unlock(&g_state.lock);
+    save_config();
+    update_led_scene();
+    app_log("lighting", "Saved %s LED profile: %s at %u%%",
+            mp_led_scene_name((enum mp_led_scene)request->scene),
+            mp_led_effect_name((enum mp_led_effect)profile.effect), profile.brightness);
+    return ipc_send_json(client, 200, "{\"ok\":true}");
 }
 
-static int config_write_full(int fd, const void *buffer, size_t length) {
-    const unsigned char *cursor = buffer;
-    while (length > 0) {
-        ssize_t wrote = write(fd, cursor, length);
-        if (wrote < 0 && errno == EINTR) continue;
-        if (wrote <= 0) return -1;
-        cursor += (size_t)wrote;
-        length -= (size_t)wrote;
-    }
-    return 0;
+static int ipc_config_led_global(int client, const struct mp_ipc_led_global_config *request) {
+    struct mp_led_global_settings settings = request->settings;
+    sanitize_led_settings(&settings);
+    pthread_mutex_lock(&g_state.lock);
+    g_state.led_settings = settings;
+    pthread_mutex_unlock(&g_state.lock);
+    save_config();
+    update_led_scene();
+    app_log("lighting", "Saved global LED settings: %s, max %u%%, gains %u/%u/%u",
+            settings.enabled ? "enabled" : "disabled", settings.max_brightness,
+            settings.red_gain, settings.green_gain, settings.blue_gain);
+    return ipc_send_json(client, 200, "{\"ok\":true}");
+}
+
+static int ipc_led_preview(int client, const struct mp_ipc_led_preview *request) {
+    if (request->scene >= MP_LED_SCENE_COUNT)
+        return ipc_send_json(client, 400, "{\"ok\":false,\"error\":\"invalid LED scene\"}");
+    if (!mp_led_ready())
+        return ipc_send_json(client, 503, "{\"ok\":false,\"error\":\"RGB LED unavailable\"}");
+
+    struct mp_led_profile profile = request->profile;
+    sanitize_led_profile(&profile);
+    int hold_seconds = clamp_int(request->hold_seconds, 1, 30);
+    pthread_mutex_lock(&g_state.lock);
+    g_state.led_preview_scene = request->scene;
+    g_state.led_preview_profile = profile;
+    g_state.led_preview_bypass_master = request->bypass_master ? 1 : 0;
+    g_state.led_preview_raw_output = request->raw_output ? 1 : 0;
+    g_state.led_preview_until = time(NULL) + hold_seconds;
+    pthread_mutex_unlock(&g_state.lock);
+    update_led_scene();
+    return ipc_send_json(client, 200, "{\"ok\":true}");
 }
 
 static int ipc_config_export(int client) {
@@ -5374,58 +5709,47 @@ static int ipc_config_export(int client) {
     if (fd < 0)
         return ipc_send_json(client, 500, "{\"ok\":false,\"error\":\"configuration could not be read\"}");
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
         (uint64_t)st.st_size > MP_IPC_CONFIG_MAX_BYTES) {
         close(fd);
-        return ipc_send_json(client, 500, "{\"ok\":false,\"error\":\"configuration is invalid or too large\"}");
+        return ipc_send_json(client, 500, "{\"ok\":false,\"error\":\"configuration is too large\"}");
     }
-    char *data = malloc((size_t)st.st_size);
+    char *data = malloc((size_t)st.st_size ? (size_t)st.st_size : 1u);
     if (!data) {
         close(fd);
         return ipc_send_json(client, 500, "{\"ok\":false,\"error\":\"allocation failed\"}");
     }
-    int ok = config_read_full(fd, data, (size_t)st.st_size) == 0;
+    ssize_t got = read(fd, data, (size_t)st.st_size);
     close(fd);
-    if (!ok) {
+    if (got != st.st_size) {
         free(data);
         return ipc_send_json(client, 500, "{\"ok\":false,\"error\":\"configuration could not be read\"}");
     }
-    int rc = ipc_send_response(client, 200, MP_IPC_CONTENT_TEXT, data, (size_t)st.st_size);
+    int rc = ipc_send_response(client, 200, MP_IPC_CONTENT_TEXT, data, (size_t)got);
     free(data);
     return rc;
 }
 
 static int config_blob_valid(const struct mp_ipc_config_blob *blob) {
     if (!blob || blob->length == 0 || blob->length > MP_IPC_CONFIG_MAX_BYTES) return 0;
-    int has_clock_name = 0;
-    int has_alarm = 0;
     for (uint32_t i = 0; i < blob->length; i++) {
         unsigned char ch = (unsigned char)blob->data[i];
-        if (ch == 0 || ch == '\r') return 0;
-        if (ch < 0x09 || (ch > 0x0a && ch < 0x20)) return 0;
+        if (ch == 0) return 0;
+        if (ch < 0x09 || (ch > 0x0d && ch < 0x20)) return 0;
     }
-    char copy[MP_IPC_CONFIG_MAX_BYTES + 1u];
-    memcpy(copy, blob->data, blob->length);
-    copy[blob->length] = '\0';
-    char *save = NULL;
-    for (char *line = strtok_r(copy, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
-        if (!strchr(line, '=')) return 0;
-        if (strncmp(line, "clock_name=", 11) == 0) has_clock_name = 1;
-        if (strncmp(line, "alarm1_enabled=", 15) == 0) has_alarm = 1;
-    }
-    return has_clock_name && has_alarm;
+    return 1;
 }
 
 static int ipc_config_import(int client, const struct mp_ipc_config_blob *blob) {
     if (!config_blob_valid(blob))
         return ipc_send_json(client, 400, "{\"ok\":false,\"error\":\"backup configuration is invalid\"}");
-    (void)audio_stop_and_wait(3000u);
+    (void)audio_force_stop_and_wait(3000u);
     ensure_dir(CONFIG_DIR);
     char tmp_path[512];
     snprintf(tmp_path, sizeof(tmp_path), CONFIG_FILE ".restore");
     int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0640);
     int failed = fd < 0;
-    if (!failed && (config_write_full(fd, blob->data, blob->length) != 0 || fsync(fd) != 0)) failed = 1;
+    if (!failed && (write_all(fd, blob->data, blob->length) != 0 || fsync(fd) != 0)) failed = 1;
     if (fd >= 0 && close(fd) != 0) failed = 1;
     if (failed) {
         unlink(tmp_path);
@@ -5439,81 +5763,32 @@ static int ipc_config_import(int client, const struct mp_ipc_config_blob *blob) 
     reset_persistent_state_locked();
     pthread_mutex_unlock(&g_state.lock);
     load_config();
-    (void)migrate_font_policy();
+    (void)apply_default_font_selection();
     font_cache_reset();
+    invalidate_image_assets(0);
+    invalidate_image_assets(1);
     pthread_mutex_lock(&g_state.lock);
     g_state.display_mode = 0;
     g_state.display_dirty = 1;
     pthread_mutex_unlock(&g_state.lock);
     save_config();
+    update_led_scene();
     app_log("backup", "Configuration restored from backup");
     return ipc_send_json(client, 200, "{\"ok\":true}");
 }
 
-static int ipc_bluetooth_state(int client, const struct mp_ipc_bluetooth_state *request) {
-    if (!request) return ipc_bad_payload(client);
-
-    char title[MP_ID3_TEXT_MAX];
-    char artist[MP_ID3_TEXT_MAX];
-    char passkey[MP_IPC_BLUETOOTH_PASSKEY_MAX];
-    size_t title_copy = sizeof(request->title) < sizeof(title) - 1
-        ? sizeof(request->title) : sizeof(title) - 1;
-    size_t artist_copy = sizeof(request->artist) < sizeof(artist) - 1
-        ? sizeof(request->artist) : sizeof(artist) - 1;
-    size_t passkey_copy = sizeof(request->pairing_passkey) < sizeof(passkey) - 1
-        ? sizeof(request->pairing_passkey) : sizeof(passkey) - 1;
-    memcpy(title, request->title, title_copy);
-    title[title_copy] = '\0';
-    memcpy(artist, request->artist, artist_copy);
-    artist[artist_copy] = '\0';
-    memcpy(passkey, request->pairing_passkey, passkey_copy);
-    passkey[passkey_copy] = '\0';
-
-    int pairing_active = request->pairing_passkey_active ? 1 : 0;
-    if (pairing_active) {
-        size_t len = strlen(passkey);
-        if (len != 6) pairing_active = 0;
-        for (size_t i = 0; pairing_active && i < len; i++)
-            if (!isdigit((unsigned char)passkey[i])) pairing_active = 0;
-    }
-    if (!pairing_active) passkey[0] = '\0';
-
-    int playing = request->playing ? 1 : 0;
-    int changed = 0;
+static int ipc_factory_reset(int client) {
+    (void)audio_force_stop_and_wait(3000u);
     pthread_mutex_lock(&g_state.lock);
-
-    if (playing != g_state.bluetooth_audio_playing ||
-        (playing && (strcmp(title, g_state.bluetooth_audio_title) != 0 ||
-                     strcmp(artist, g_state.bluetooth_audio_artist) != 0))) {
-        changed = 1;
-        if (playing)
-            g_state.bluetooth_audio_scroll_started_ms = monotonic_millis();
-    }
-    g_state.bluetooth_audio_playing = playing;
-    if (playing) {
-        safe_str(g_state.bluetooth_audio_title, sizeof(g_state.bluetooth_audio_title), title);
-        safe_str(g_state.bluetooth_audio_artist, sizeof(g_state.bluetooth_audio_artist), artist);
-    } else {
-        g_state.bluetooth_audio_title[0] = '\0';
-        g_state.bluetooth_audio_artist[0] = '\0';
-        g_state.bluetooth_audio_scroll_started_ms = 0;
-    }
-
-    if (pairing_active != g_state.bluetooth_pairing_passkey_active ||
-        strcmp(passkey, g_state.bluetooth_pairing_passkey) != 0) {
-        changed = 1;
-    }
-    g_state.bluetooth_pairing_passkey_active = pairing_active;
-    safe_str(g_state.bluetooth_pairing_passkey,
-             sizeof(g_state.bluetooth_pairing_passkey), passkey);
-
-    if (pairing_active) {
-        /* A numeric comparison request must always be visible on the OLED. */
-        g_state.display_mode = 0;
-    }
-    if (changed) g_state.display_dirty = 1;
+    reset_persistent_state_locked();
     pthread_mutex_unlock(&g_state.lock);
-
+    (void)apply_default_font_selection();
+    font_cache_reset();
+    invalidate_image_assets(0);
+    invalidate_image_assets(1);
+    save_config();
+    update_led_scene();
+    app_log("system", "Factory reset completed");
     return ipc_send_json(client, 200, "{\"ok\":true}");
 }
 
@@ -5526,6 +5801,12 @@ static int ipc_dispatch(int client, uint16_t opcode, const void *payload, size_t
         case MP_IPC_OP_DISPLAY_ACTION:
             EXPECT(struct mp_ipc_display_action);
             return ipc_display_action(client, payload);
+        case MP_IPC_OP_DISPLAY_MESSAGE:
+            EXPECT(struct mp_ipc_display_message);
+            return ipc_display_message(client, payload);
+        case MP_IPC_OP_MESSAGE_PREVIEW:
+            EXPECT(struct mp_ipc_display_message);
+            return ipc_message_preview(client, payload);
         case MP_IPC_OP_CONFIG_ALARM:
             EXPECT(struct mp_ipc_alarm_config);
             return ipc_config_alarm(client, payload);
@@ -5538,9 +5819,6 @@ static int ipc_dispatch(int client, uint16_t opcode, const void *payload, size_t
         case MP_IPC_OP_CONFIG_DISPLAY:
             EXPECT(struct mp_ipc_display_config);
             return ipc_config_display(client, payload);
-        case MP_IPC_OP_WEATHER_UPDATE:
-            EXPECT(struct mp_ipc_weather_update);
-            return ipc_weather_update(client, payload);
         case MP_IPC_OP_LOGS_GET:
             if (payload_len != 0) return ipc_bad_payload(client);
             return ipc_logs_get(client);
@@ -5568,9 +5846,18 @@ static int ipc_dispatch(int client, uint16_t opcode, const void *payload, size_t
         case MP_IPC_OP_CONFIG_IMPORT:
             EXPECT(struct mp_ipc_config_blob);
             return ipc_config_import(client, payload);
-        case MP_IPC_OP_BLUETOOTH_STATE:
-            EXPECT(struct mp_ipc_bluetooth_state);
-            return ipc_bluetooth_state(client, payload);
+        case MP_IPC_OP_FACTORY_RESET:
+            if (payload_len != 0) return ipc_bad_payload(client);
+            return ipc_factory_reset(client);
+        case MP_IPC_OP_CONFIG_LED:
+            EXPECT(struct mp_ipc_led_config);
+            return ipc_config_led(client, payload);
+        case MP_IPC_OP_CONFIG_LED_GLOBAL:
+            EXPECT(struct mp_ipc_led_global_config);
+            return ipc_config_led_global(client, payload);
+        case MP_IPC_OP_LED_PREVIEW:
+            EXPECT(struct mp_ipc_led_preview);
+            return ipc_led_preview(client, payload);
         default:
             return ipc_send_json(client, 404, "{\"ok\":false,\"error\":\"unknown IPC opcode\"}");
     }
@@ -5619,17 +5906,22 @@ static ssize_t ipc_expected_payload_size(uint16_t opcode) {
         case MP_IPC_OP_PING:
         case MP_IPC_OP_DISPLAY_PREVIEW:
         case MP_IPC_OP_CONFIG_EXPORT:
+        case MP_IPC_OP_FACTORY_RESET:
             return 0;
         case MP_IPC_OP_DISPLAY_ACTION: return sizeof(struct mp_ipc_display_action);
         case MP_IPC_OP_BRIGHTNESS_PREVIEW: return sizeof(struct mp_ipc_brightness_preview);
+        case MP_IPC_OP_DISPLAY_MESSAGE:
+        case MP_IPC_OP_MESSAGE_PREVIEW:
+            return sizeof(struct mp_ipc_display_message);
         case MP_IPC_OP_CONFIG_ALARM: return sizeof(struct mp_ipc_alarm_config);
         case MP_IPC_OP_CONFIG_AUDIO: return sizeof(struct mp_ipc_audio_config);
         case MP_IPC_OP_CONFIG_PERSONALIZATION: return sizeof(struct mp_ipc_personalization_config);
         case MP_IPC_OP_CONFIG_DISPLAY: return sizeof(struct mp_ipc_display_config);
-        case MP_IPC_OP_WEATHER_UPDATE: return sizeof(struct mp_ipc_weather_update);
         case MP_IPC_OP_ASSET_EVENT: return sizeof(struct mp_ipc_asset_event);
         case MP_IPC_OP_CONFIG_IMPORT: return sizeof(struct mp_ipc_config_blob);
-        case MP_IPC_OP_BLUETOOTH_STATE: return sizeof(struct mp_ipc_bluetooth_state);
+        case MP_IPC_OP_CONFIG_LED: return sizeof(struct mp_ipc_led_config);
+        case MP_IPC_OP_LED_PREVIEW: return sizeof(struct mp_ipc_led_preview);
+        case MP_IPC_OP_CONFIG_LED_GLOBAL: return sizeof(struct mp_ipc_led_global_config);
         default: return -1;
     }
 }
@@ -5737,6 +6029,18 @@ static void *ipc_thread_main(void *arg) {
 
 /* ---------------- Main loop ---------------- */
 
+static void enforce_bedtime_music_policy(void) {
+    int allow_music;
+    int playing;
+    pthread_mutex_lock(&g_state.lock);
+    allow_music = g_state.bedtime_music_enabled;
+    playing = g_state.audio_playing;
+    pthread_mutex_unlock(&g_state.lock);
+    if (!allow_music && playing && is_bedtime_now() && !audio_is_alarm_session()) {
+        if (audio_request_stop()) app_log("music", "Music stopped because bedtime began");
+    }
+}
+
 static void check_alarm(void) {
     time_t now = time(NULL);
     struct tm tmv;
@@ -5765,8 +6069,9 @@ static void check_alarm(void) {
     pthread_mutex_unlock(&g_state.lock);
 
     if (fire) {
-        /* Commit the occurrence before opening audio so a power loss cannot
-           make this alarm eligible again after restart on the same date. */
+        /* Commit the occurrence before opening audio. A sudden power loss while
+           the alarm is playing must not make the same alarm eligible again when
+           the service restarts later that day. */
         save_config();
         app_log("alarm", "Alarm %d fired at %02d:%02d", fire_id,
                 fire_alarm.hour, fire_alarm.min);
@@ -5789,24 +6094,37 @@ int main(void) {
     srand((unsigned int)(time(NULL) ^ getpid()));
 
     ensure_dir(APP_ROOT);
+    ensure_dir(IMAGE_DIR);
+    ensure_dir(BEDTIME_IMAGE_DIR);
     ensure_dir(MUSIC_DIR);
+    ensure_dir(STORY_DIR);
     ensure_dir(FONT_DIR);
     ensure_dir(CONFIG_DIR);
     init_alarm_defaults();
     load_config();
     int alarm_history_migrated = migrate_alarm_last_fired_dates();
-    int default_font_applied = migrate_font_policy();
-    if (default_font_applied)
-        app_log("display", "Applied DejaVu Sans Mono default clock font");
-    save_config(); /* normalize, persist migration, and discard retired keys */
-    if (alarm_history_migrated)
-        app_log("alarm", "Migrated the last alarm occurrence into persistent replay protection");
-    app_log("system", "mk-clock-adult %s starting", APP_VERSION);
-    room_sensor_configure();
+    int default_font_applied = apply_default_font_selection();
+    if (default_font_applied || alarm_history_migrated) {
+        save_config();
+        if (default_font_applied)
+            app_log("display", "Applied the default clock font selection");
+        if (alarm_history_migrated)
+            app_log("alarm", "Migrated the last alarm occurrence into persistent replay protection");
+    }
+    app_log("system", "mk-piclock %s starting on %s", APP_VERSION, MP_PLATFORM_PROFILE);
 
     int touch_available = (touch_init() == 0);
-    if (touch_available) app_log("system", "TTP223B touch input initialized on GPIO %d", GPIO_TOUCH);
-    else app_log("system", "TTP223B touch input unavailable on GPIO %d", GPIO_TOUCH);
+    if (touch_available) app_log("system", "TTP223B touch input initialized on gpiochip0 line %d", GPIO_TOUCH);
+    else app_log("system", "TTP223B touch input unavailable on gpiochip0 line %d", GPIO_TOUCH);
+
+    int led_available = (mp_led_init() == 0);
+    if (led_available)
+        app_log("system", "Common-cathode RGB LED initialized on gpiochip0 lines %d/%d/%d",
+                MP_LED_GPIO_RED, MP_LED_GPIO_GREEN, MP_LED_GPIO_BLUE);
+    else
+        app_log("system", "RGB LED unavailable on gpiochip0 lines %d/%d/%d",
+                MP_LED_GPIO_RED, MP_LED_GPIO_GREEN, MP_LED_GPIO_BLUE);
+    update_led_scene();
 
     if (oled_init() == 0) {
         pthread_mutex_lock(&g_state.lock);
@@ -5814,7 +6132,9 @@ int main(void) {
         pthread_mutex_unlock(&g_state.lock);
         app_log("system", "OLED initialized");
         apply_bedtime_brightness();
-        draw_weather_dashboard_screen();
+        draw_startup_screen();
+        sleep(STARTUP_GREETING_SECONDS);
+        draw_clock_screen();
     } else {
         app_log("system", "OLED init failed, core IPC will still start");
         fprintf(stderr, "OLED init failed, core IPC will still start\n");
@@ -5822,28 +6142,8 @@ int main(void) {
 
     pthread_t ipc_thread;
     pthread_t touch_thread;
-    pthread_t room_sensor_thread;
     int touch_thread_started = 0;
-    int room_sensor_thread_started = 0;
     app_log("system", "Private core IPC listening on %s", CORE_SOCKET_PATH);
-
-    struct room_sensor_snapshot room_config;
-    memset(&room_config, 0, sizeof(room_config));
-    room_sensor_snapshot(&room_config);
-    if (room_config.enabled) {
-        if (pthread_create(&room_sensor_thread, NULL, room_sensor_thread_main, NULL) == 0) {
-            room_sensor_thread_started = 1;
-        } else {
-            pthread_mutex_lock(&g_room_sensor.lock);
-            g_room_sensor.status = ROOM_SENSOR_ERROR;
-            safe_str(g_room_sensor.error, sizeof(g_room_sensor.error),
-                     "unable to start AHT10 polling thread");
-            pthread_mutex_unlock(&g_room_sensor.lock);
-            app_log("room-sensor", "Unable to start AHT10 polling thread");
-        }
-    } else {
-        app_log("room-sensor", "AHT10 room sensor disabled");
-    }
 
     if (touch_available) {
         if (pthread_create(&touch_thread, NULL, touch_thread_main, NULL) == 0) {
@@ -5863,10 +6163,14 @@ int main(void) {
     int last_sec = -1;
     int last_mode = -1;
     int last_colon_phase = -1;
+    int last_story_phase = -1;
     uint64_t last_diagnostic_refresh_ms = 0;
     while (g_running) {
         check_alarm();
+        activate_pending_message_if_due();
         apply_bedtime_brightness();
+        enforce_bedtime_music_policy();
+        update_led_scene();
 
         pthread_mutex_lock(&g_state.lock);
         int mode = g_state.display_mode;
@@ -5875,8 +6179,32 @@ int main(void) {
         int oled_ok = g_state.oled_ok;
         pthread_mutex_unlock(&g_state.lock);
 
-        int footer_refresh_active = 0;
+        int marquee_active = 0;
         if (oled_ok) {
+            if (mode == 2) {
+                time_t until;
+                char msg_image_file[IMAGE_FILE_MAX];
+                int msg_image_bedtime;
+                char msg_text[192];
+                pthread_mutex_lock(&g_state.lock);
+                until = g_state.message_until;
+                safe_str(msg_image_file, sizeof(msg_image_file), g_state.message_image_file);
+                msg_image_bedtime = g_state.message_image_bedtime;
+                safe_str(msg_text, sizeof(msg_text), g_state.message_text);
+                pthread_mutex_unlock(&g_state.lock);
+
+                if (time(NULL) >= until) {
+                    pthread_mutex_lock(&g_state.lock);
+                    g_state.display_mode = 0;
+                    g_state.message_until = 0;
+                    pthread_mutex_unlock(&g_state.lock);
+                    mode = 0;
+                    last_mode = -1;
+                } else if (dirty || mode != last_mode) {
+                    draw_message_screen_file(msg_image_file, msg_image_bedtime, msg_text);
+                }
+            }
+
             if (mode == 3) {
                 time_t diagnostic_until;
                 pthread_mutex_lock(&g_state.lock);
@@ -5903,26 +6231,41 @@ int main(void) {
                 struct tm tmv;
                 localtime_r(&now, &tmv);
                 int colon_phase = clock_colon_blink_phase();
-                footer_refresh_active = dashboard_footer_refresh_active();
-                int full_dashboard_redraw = dirty || mode != last_mode ||
-                                            tmv.tm_min != last_min;
-                int second_tick = tmv.tm_sec != last_sec ||
-                                  colon_phase != last_colon_phase;
-                if (full_dashboard_redraw) {
+                int story_phase = story_display_phase();
+                marquee_active = song_metadata_marquee_active();
+                int full_clock_redraw = dirty || mode != last_mode ||
+                    tmv.tm_min != last_min || story_phase != last_story_phase ||
+                    clock_image_refresh_due();
+                int second_tick = story_phase == 0 &&
+                    (tmv.tm_sec != last_sec || colon_phase != last_colon_phase);
+
+                if (full_clock_redraw) {
                     last_min = tmv.tm_min;
                     last_sec = tmv.tm_sec;
                     last_colon_phase = colon_phase;
-                    draw_weather_dashboard_screen();
+                    last_story_phase = story_phase;
+                    draw_clock_screen();
                 } else {
+                    int framebuffer_changed = 0;
+
                     if (second_tick) {
                         last_sec = tmv.tm_sec;
                         last_colon_phase = colon_phase;
-                        if (update_dashboard_second_tick(tmv.tm_sec, colon_phase) == 0)
-                            (void)oled_flush();
-                        else
-                            draw_weather_dashboard_screen();
+                        if (update_clock_second_tick(tmv.tm_sec, colon_phase) == 0) {
+                            framebuffer_changed = 1;
+                        } else {
+                            last_min = tmv.tm_min;
+                            last_story_phase = story_phase;
+                            draw_clock_screen();
+                        }
                     }
-                    if (footer_refresh_active) refresh_dashboard_footer();
+
+                    if (marquee_active) {
+                        redraw_clock_footer();
+                        framebuffer_changed = 1;
+                    }
+
+                    if (framebuffer_changed) (void)oled_flush();
                 }
             } else if (mode == 1) {
                 if (dirty || mode != last_mode) {
@@ -5933,13 +6276,13 @@ int main(void) {
         }
 
         last_mode = mode;
-        usleep(footer_refresh_active ? DASHBOARD_MARQUEE_FRAME_US : 250000u);
+        usleep(marquee_active ? SONG_SCROLL_FRAME_US : 250000u);
     }
 
     if (touch_thread_started) pthread_join(touch_thread, NULL);
-    if (room_sensor_thread_started) pthread_join(room_sensor_thread, NULL);
     touch_close();
-    (void)audio_stop_and_wait(3000u);
+    (void)audio_force_stop_and_wait(3000u);
+    mp_led_shutdown();
     pthread_mutex_lock(&g_font.lock);
     font_cache_close_locked();
     pthread_mutex_unlock(&g_font.lock);

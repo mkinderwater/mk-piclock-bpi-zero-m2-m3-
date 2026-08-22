@@ -1,57 +1,60 @@
-## 2.3.22
+# mk-piclock v1.9.17 BPI-M2 Zero R21 Release Notes
 
-- Simplifies Bluetooth media display to AVRCP Title only; separate Artist metadata is ignored.
-- Decodes busctl octal-escaped UTF-8 bytes before the existing UTF-8-safe IPC path (for example `No\303\253l` becomes internal UTF-8 `Noël`).
-- OLED metadata cleanup folds common accented Latin characters to display-safe ASCII, so `Noël` renders as `Noel` rather than an unsupported glyph or escaped byte sequence.
-- Keeps the 2.3.20/2.3.21 bounded metadata refresh behavior, retaining the last non-empty Title across partial iPhone Track updates.
-- Bluetooth audio level, pairing/connect behavior, resampling, weather GUI, local MP3/alarm audio and hardware behavior are unchanged from 2.3.21.
+## Serialized music upload and transcoding
 
-## 2.3.22
+- Music uploads remain limited to 14 MP3 files per batch in both the browser and API.
+- The internal job table is now 14 slots, matching one full batch.
+- Only one music batch may be received at a time. A competing upload is rejected before its request body is written to temporary storage.
+- Transcoding starts only after the selected batch is fully staged and runs one song at a time.
+- New music uploads are rejected while any song is queued or processing, avoiding upload I/O competing with transcoding CPU and SD-card I/O.
+- All R19 base-image, touch, OLED, RGB LED, audio, alarm, story, message, font and GUI behavior is retained.
 
-- Retunes Bluetooth speaker protection after 2.3.20 proved too quiet.
-- Dual-mono Bluetooth coefficients increase from `0.35 + 0.35` to `0.42 + 0.42`, restoring output level while retaining approximately 1.51 dB of peak headroom versus 2.3.19.
-- Keeps the 2.3.20 bounded metadata refresh burst and adds per-device partial Track merging: non-empty Title and Artist values are retained independently so iPhone AVRCP updates cannot erase the other field while it arrives separately.
-- Bluetooth metadata continues through UTF-8-safe IPC truncation and the same OLED `oled_filter_metadata_text()` cleanup/formatter/marquee path used by local MP3 metadata.
-- Bluetooth pairing/connect behavior, conditional `sinc-fastest` resampling, local MP3/alarm playback, weather GUI, and system GUI are unchanged.
+## R19 base-image migration retained
+R19 moves the kid clock from the former Armbian-managed hardware setup to the same validated appliance image used by the current adult clock.
 
-## 2.3.20
+## New base image
 
-- Keeps 2.3.19 Bluetooth pairing/connect behavior unchanged.
-- Adds ~3.1 dB fixed Bluetooth peak headroom in the dual-mono route to reduce speaker rattle on loud transients with effectively zero added CPU cost.
-- Local MP3/alarm audio is unchanged.
-- Adds a bounded 5-second, 0.5-second-interval Bluetooth media refresh burst when A2DP becomes active or AVRCP track metadata changes, improving delayed/inconsistent iPhone title/artist pickup without continuous polling.
+```text
+Base image:   bpi-zero-clock 1.0.4-preview36
+Hardware:     bpi-m2-zero-r1
+Kernel ABI:   6.12.101+deb13-armmp
+Audio mode:   MAX98357A playback-only
+```
 
-## 2.3.19
+- Removed the application-owned MAX98357A Device Tree overlay.
+- Removed manual boot/overlay setup from the active installation path.
+- Added exact base-image, kernel, DTB, audio, watchdog and first-boot verification before installation.
+- The base image owns I2S0, MAX98357A SD/EN on PA1, the 5 ms enable delay and `mclk-fs = 256`.
+- The application continues automatic ALSA card discovery and mono-to-dual-mono playback.
 
-- Fixes a false **Bluetooth control service unavailable** GUI error after a successful device Connect action.
-- Bluetooth status reads retain the short 4-second control-service health timeout.
-- Pairing/device actions receive action-appropriate control-socket timeouts (30s pairing / 35s device actions); HTTP request inactivity allowance is 40s without changing core IPC timeouts.
-- Successful Bluetooth device actions now queue the full inventory/media snapshot through the existing event-driven refresh worker instead of blocking the GUI request on a second expensive scan.
-- Bluetooth pairing/control semantics, metadata/title/artist display, pairing-only rapid polling, dual-mono audio and conditional `sinc-fastest` resampling are otherwise unchanged from 2.3.18.
+## Touch wiring migration
 
-# mk-clock-adult 2.3.19 release notes
+The new image uses the current hardware contract:
 
-## Weather panel GUI clarity
+```text
+TTP223B VCC -> 3.3 V / physical pin 17
+TTP223B GND -> GND / physical pin 39
+TTP223B OUT -> PA17 / physical pin 37 / gpiochip0 line 17
+PA21 / physical pin 38 -> free
+```
 
-- Weather panel controls are now mode-aware: irrelevant inputs are hidden instead of merely disabled.
-- Inside sensor, Outside now, and Today low / high show no extra configuration fields.
-- Hours ahead shows only the 1–48 hour offset input.
-- Specific time shows only the forecast-hour input.
-- Each panel shows a short explanation for the selected source.
-- Weather data semantics and backend configuration are unchanged.
+R18 used PA21 / physical pin 38 for touch. Existing kid-clock hardware must move only the TTP223B OUT wire from pin 38 to pin 37 when adopting the new image.
 
-## System GUI cleanup
+## Retained kid-clock hardware
 
-- Built directly from mk-clock-adult 2.3.16.
-- Removed the following Storage rows from the System GUI because they are not useful on the production Banana Pi image and consistently report unavailable:
-  - Boot partition
-  - Boot filesystem
-  - Boot mount
-- Removed the corresponding browser-side diagnostics bindings.
-- The lower-level diagnostics collector/API is retained for support/CLI use; only the GUI presentation is removed.
-- Bluetooth pairing/control, pairing-only rapid polling, Bluetooth dual-mono audio path, conditional `sinc-fastest` resampling, local MP3/alarm playback, kernel, Device Tree and MAX98357A behavior are unchanged.
+- SSD1322 OLED on `/dev/spidev0.0`.
+- OLED reset on PA0 / line 0 and D/C on PA2 / line 2.
+- Common-cathode RGB LED on PA7, PA8 and PA9.
+- MAX98357A BCLK/LRC/DIN on physical pins 27/28/40.
+- MAX98357A SD/EN on physical pin 11, controlled by the base-image codec driver.
+- All v1.9.17 alarms, images, Story Mode, messages, music, fonts and GUI behavior retained.
 
-## Baseline
+## Release identity
 
-- Requires `bpi-zero-clock 1.0.3` / `bpi-m2-zero-r1`.
-- Retains the lean 2.3.10+ APT dependency list.
+```text
+Product:     1.9.17-bpi-m2-zero-r21
+HTTP API:    1.26
+Private IPC: 16
+Platform:    BPI-M2 Zero
+Base image:  bpi-zero-clock 1.0.4-preview36
+```

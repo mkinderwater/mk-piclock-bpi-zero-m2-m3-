@@ -1,0 +1,14 @@
+# Build/runtime dependencies for mk-piclock Kids on bpi-zero-clock.
+gcc
+make
+libc6-dev
+pkg-config
+ca-certificates
+fonts-dejavu-mono
+libgpiod-dev
+libfreetype-dev
+libasound2-dev
+libmpg123-dev
+libmicrohttpd-dev
+libpng-dev
+libmp3lame-dev
